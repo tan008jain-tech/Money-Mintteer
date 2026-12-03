@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import os
-from datetime import datetime, timezone
+import tempfile
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import RLock
@@ -204,6 +205,89 @@ class OrderLifecycleJournal:
                 raise ValueError(f"Order journal has an unsupported event at line {index + 1}")
             events.append(event)
         return events
+
+    def compact_expired_events(
+        self,
+        retention_days: int = 30,
+        *,
+        now: datetime | None = None,
+    ) -> int | None:
+        """Atomically retain recent events only when journal state is safely flat.
+
+        Returns the number of removed events. Returns None when unresolved intents,
+        legacy close orders, non-terminal MM orders, or unreconciled MM inventory
+        make pruning unsafe. Historical records are never pruned on an uncertain
+        broker/journal state.
+        """
+        if retention_days < 1:
+            raise ValueError("retention_days must be at least 1")
+        now_utc = now or datetime.now(timezone.utc)
+        if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+            raise ValueError("now must be timezone-aware")
+        cutoff = now_utc.astimezone(timezone.utc) - timedelta(days=retention_days)
+
+        with self._lock:
+            if not self.path.exists():
+                return 0
+            events = self.read_events()
+            if not events:
+                return 0
+
+            # Preserve the journal in full whenever its state cannot be proven safe.
+            if self.has_unresolved_entry_intents() or self.unowned_legacy_close_order_ids():
+                return None
+            if self.owned_position_quantities():
+                return None
+
+            terminal_statuses = TERMINAL_ORDER_STATUSES | {"done_for_day"}
+            for record in self.owned_order_records().values():
+                status = str(record.get("status") or "").strip().lower()
+                if status not in terminal_statuses:
+                    return None
+
+            retained: list[dict[str, Any]] = []
+            expired_count = 0
+            for event in events:
+                event_time = self._event_time(event)
+                # An event without a trustworthy timestamp is retained rather than
+                # guessed to be old and discarded.
+                if event_time is None or event_time >= cutoff:
+                    retained.append(event)
+                else:
+                    expired_count += 1
+
+            if expired_count == 0:
+                return 0
+
+            fd, temporary_path = tempfile.mkstemp(
+                dir=str(self.path.parent),
+                prefix=f".{self.path.name}.",
+                suffix=".tmp",
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\\n") as handle:
+                    for event in retained:
+                        handle.write(
+                            json.dumps(
+                                event,
+                                ensure_ascii=False,
+                                default=_plain,
+                                separators=(",", ":"),
+                            )
+                        )
+                        handle.write("\\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                os.replace(temporary_path, self.path)
+            except Exception:
+                try:
+                    if os.path.exists(temporary_path):
+                        os.remove(temporary_path)
+                except OSError:
+                    pass
+                raise
+
+            return expired_count
 
     @staticmethod
     def _event_time(event: dict[str, Any]) -> datetime | None:
