@@ -2977,6 +2977,7 @@ class LiveMarketBot:
         # remains the authoritative account-level result.
         journal = getattr(self.portfolio_manager, "order_journal", None)
         session_start = getattr(self, "_session_start_utc", None)
+        reconciliation_ok = False
         if journal is not None and isinstance(session_start, datetime):
             report_end = datetime.now(timezone.utc)
             if session_start.tzinfo is None or session_start.utcoffset() is None:
@@ -3016,6 +3017,32 @@ class LiveMarketBot:
                     )
                 except Exception as exc:
                     self.logger.warning(f"[Trade P&L] Session fill summary unavailable: {exc}")
+
+        # Compact only after a completed session with a verified flat broker
+        # snapshot and successful order/fill reconciliation. The journal performs
+        # additional checks for unresolved intents, non-terminal orders and exposure.
+        if (
+            journal is not None
+            and status == "completed"
+            and snapshot_verified
+            and reconciliation_ok
+        ):
+            try:
+                pruned_events = journal.compact_expired_events(retention_days=30)
+                if pruned_events is None:
+                    self.logger.warning(
+                        "[Order Journal] 30-day retention skipped: journal state is not "
+                        "provably flat and terminal; preserving all records."
+                    )
+                elif pruned_events:
+                    self.logger.info(
+                        f"[Order Journal] 30-day retention removed {pruned_events} expired events "
+                        "after verified session completion."
+                    )
+            except Exception as exc:
+                self.logger.warning(
+                    f"[Order Journal] 30-day retention skipped; original journal preserved: {exc}"
+                )
 
         if cycles == 0 and not snapshot_verified:
             self.logger.info(
