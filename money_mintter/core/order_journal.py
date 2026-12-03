@@ -265,7 +265,7 @@ class OrderLifecycleJournal:
                 suffix=".tmp",
             )
             try:
-                with os.fdopen(fd, "w", encoding="utf-8", newline="\\n") as handle:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
                     for event in retained:
                         handle.write(
                             json.dumps(
@@ -275,7 +275,7 @@ class OrderLifecycleJournal:
                                 separators=(",", ":"),
                             )
                         )
-                        handle.write("\\n")
+                        handle.write("\n")
                     handle.flush()
                     os.fsync(handle.fileno())
                 os.replace(temporary_path, self.path)
