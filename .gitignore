@@ -13,3 +13,7 @@ htmlcov/
 /build/
 *.egg-info/
 logs/mm_session.lock
+# Runtime state is generated locally and must not enter source control.
+/logs/*.jsonl
+/logs/.*.tmp
+/data/cache/
