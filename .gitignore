@@ -17,3 +17,4 @@ logs/mm_session.lock
 /logs/*.jsonl
 /logs/.*.tmp
 /data/cache/
+/logs/
