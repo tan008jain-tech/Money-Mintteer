@@ -1665,7 +1665,7 @@ class LivePortfolioManager:
             )
             if execution_quote is None:
                 continue
-            executable_price, quote_bid, quote_ask = execution_quote
+            executable_price, _, quote_ask = execution_quote
 
             # Recalculate geometry and R/R from the side-aware executable quote,
             # using the same two-decimal prices that will be sent to the broker.
