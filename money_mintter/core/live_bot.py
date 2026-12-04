@@ -785,14 +785,14 @@ class LivePortfolioManager:
         self._last_equity_date = None
         self.on_unprotected: Any | None = None
 
-    def _get_executable_price(
+    def _get_execution_quote(
         self,
         symbol: str,
         side: Side,
         signal_entry_price: float,
         settings: Settings,
-    ) -> float | None:
-        """Return a fresh side-aware quote price, or fail closed with a logged reason."""
+    ) -> tuple[float, float, float] | None:
+        """Return (executable price, bid, ask) from a fresh validated quote."""
         if self.stock_client is None or not hasattr(self.stock_client, "get_stock_latest_quote"):
             self.logger.info(
                 f"Skipping {symbol}: latest-quote client unavailable [REJECTED_QUOTE_CLIENT_UNAVAILABLE]"
@@ -894,13 +894,24 @@ class LivePortfolioManager:
                 f"executable={executable_price:.4f} age={quote_age:.2f}s "
                 f"spread={spread_pct:.4%} deviation={deviation:.4%}"
             )
-            return executable_price
+            return executable_price, bid, ask
         except Exception as exc:
             self.logger.info(
                 f"Skipping {symbol}: latest quote retrieval/validation failed ({exc}) "
                 "[REJECTED_QUOTE_RETRIEVAL_ERROR]"
             )
             return None
+
+    def _get_executable_price(
+        self,
+        symbol: str,
+        side: Side,
+        signal_entry_price: float,
+        settings: Settings,
+    ) -> float | None:
+        """Return only the side-aware executable price when quote sides are not needed."""
+        quote = self._get_execution_quote(symbol, side, signal_entry_price, settings)
+        return quote[0] if quote is not None else None
 
     def reconcile_order_journal(self) -> bool:
         """Reconcile tracked Alpaca orders and fills; return False when journal state is unsafe."""
@@ -1646,14 +1657,15 @@ class LivePortfolioManager:
             norm_sym = normalize_symbol(sym)
             signal_entry_price = float(inst.entry_price)
             side_val = inst.side
-            executable_price = self._get_executable_price(
+            execution_quote = self._get_execution_quote(
                 sym,
                 side_val,
                 signal_entry_price,
                 settings,
             )
-            if executable_price is None:
+            if execution_quote is None:
                 continue
+            executable_price, _, quote_ask = execution_quote
 
             # Recalculate geometry and R/R from the side-aware executable quote,
             # using the same two-decimal prices that will be sent to the broker.
@@ -1671,6 +1683,20 @@ class LivePortfolioManager:
                     f"target={tp_price:.2f}) [REJECTED_EXECUTION_BRACKET_GEOMETRY]"
                 )
                 continue
+
+            # Alpaca requires a short bracket's protective buy stop to be at
+            # least $0.01 above the current market price. Use the fresh IEX ask
+            # as a conservative quote-side reference. Do not move the ICT stop:
+            # reject this candidate before journaling or submitting an order.
+            if side_val is Side.SELL:
+                minimum_short_stop = Decimal(str(quote_ask)) + Decimal("0.01")
+                if Decimal(str(sl_price)) < minimum_short_stop:
+                    self.logger.info(
+                        f"Skipping {sym}: short protective stop=${sl_price:.2f} must be "
+                        f"at least ${minimum_short_stop:.2f} (one cent above fresh "
+                        f"IEX ask=${quote_ask:.2f}) [REJECTED_SHORT_STOP_PRICE_DISTANCE]"
+                    )
+                    continue
 
             risk_per_share = abs(curr_price - sl_price)
             reward = abs(tp_price - curr_price)

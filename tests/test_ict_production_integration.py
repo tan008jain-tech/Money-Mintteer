@@ -441,6 +441,7 @@ def test_scanner_excludes_malformed_symbol_bars_without_aborting_other_symbols(
 def _execution_instruction(
     symbol: str,
     *,
+    side: Side = Side.BUY,
     entry: float = 100.0,
     stop: float = 98.0,
     target: float = 105.0,
@@ -450,7 +451,7 @@ def _execution_instruction(
 ) -> ICTExecutionInstruction:
     return ICTExecutionInstruction(
         symbol=symbol,
-        side=Side.BUY,
+        side=side,
         entry_price=entry,
         stop_price=stop,
         target_price=target,
@@ -660,6 +661,63 @@ def test_max_open_positions_setting_is_enforced_against_positions_and_orders(mon
 
     assert sent == 0
     assert submitted == []
+
+
+@pytest.mark.parametrize(
+    ("stop", "expected_orders"),
+    [
+        (341.90, 0),  # Reproduces the rejected AVGO stop from the Dec 3 session.
+        (342.03, 0),  # Exactly at the ask is still inside the required one-cent buffer.
+        (342.04, 1),  # One cent above the fresh ask passes the quote-side preflight.
+    ],
+)
+def test_short_bracket_stop_respects_alpaca_market_price_buffer(
+    stop: float,
+    expected_orders: int,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    logger = logging.getLogger("short_bracket_stop_price_buffer")
+    submitted = []
+
+    class Broker:
+        def submit_order(self, request):
+            submitted.append(request)
+            return type(
+                "Order",
+                (),
+                {"order_class": "bracket", "legs": [1, 2], "id": "short-stop-test"},
+            )()
+
+    pm = LivePortfolioManager(
+        Broker(),
+        logger,
+        stock_client=FakeQuoteClient(
+            {"AVGO": 340.0},
+            quote_overrides={"AVGO": (340.00, 342.03)},
+        ),
+    )
+    instruction = _execution_instruction(
+        "AVGO",
+        side=Side.SELL,
+        entry=338.03,
+        stop=stop,
+        target=333.77,
+    )
+
+    with caplog.at_level(logging.INFO):
+        sent = pm.submit_ict_instructions(
+            [instruction],
+            locked_symbols=set(),
+            account_equity=100_000.0,
+            settings=Settings(),
+        )
+
+    assert sent == expected_orders
+    assert len(submitted) == expected_orders
+    if expected_orders == 0:
+        assert "REJECTED_SHORT_STOP_PRICE_DISTANCE" in caplog.text
+    else:
+        assert submitted[0].stop_loss.stop_price == pytest.approx(342.04)
 
 
 def test_execution_preflight_rejects_stale_quote() -> None:
