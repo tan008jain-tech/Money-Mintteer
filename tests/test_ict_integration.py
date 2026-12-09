@@ -8,7 +8,14 @@ from zoneinfo import ZoneInfo
 from money_mintter.domain import Side
 from money_mintter.strategy.candles import Candle
 from money_mintter.strategy.ict.adapter import ICTAcquisitionResult, _create_verified_acquisition_result
-from money_mintter.strategy.ict.integration import run_ict_integration, DiagnosticICTSignal, generate_production_ict_signals, ICTExecutionInstruction, ICTDeduplicationTracker
+from money_mintter.strategy.ict.integration import (
+    run_ict_integration,
+    DiagnosticICTSignal,
+    generate_production_ict_signals,
+    ICTExecutionInstruction,
+    ICTDeduplicationTracker,
+    MAX_ICT_SIGNAL_AGE_SECONDS,
+)
 import money_mintter.strategy.ict.backtest_entry_modes as bem
 from money_mintter.strategy.ict.v106_dynamic_rr_zone_entry import _G, INST
 
@@ -233,6 +240,21 @@ def test_generate_production_ict_signals_execution(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr("money_mintter.strategy.ict.integration.gen_sweep_entries_enriched", mock_gen_sweep_entries)
 
+    mock_entry_signal = {
+        "time": datetime(2026, 6, 2, 10, 0, tzinfo=ZoneInfo("America/Chicago")),
+        "zone_top": 101.0,
+        "zone_bot": 99.0,
+        "entry": 100.0,
+        "stop": 98.0,
+        "risk_pts": 2.0,
+        "score": 3,
+        "rr": 1.7,
+    }
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.apply_entry_mode",
+        lambda *args, **kwargs: dict(mock_entry_signal),
+    )
+
     tz_utc = timezone.utc
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
@@ -249,11 +271,121 @@ def test_generate_production_ict_signals_execution(monkeypatch: pytest.MonkeyPat
     assert inst.side == Side.BUY
     assert inst.entry_price == 100.0
     assert inst.stop_price == 98.0
-    # 1.1 RR target: entry + risk_pts * 1.1 * direction = 100.0 + 2.0 * 1.1 * 1.0 = 102.2
-    assert inst.target_price == pytest.approx(102.2)
+    # Production preserves the confluence-derived 1.7R from the entry-mode signal.
+    assert inst.target_price == pytest.approx(100.0 + 2.0 * 1.7)
     assert inst.risk_pts == 2.0
     assert inst.zone_type == "disp_fvg"
     assert inst.is_diagnostic is False
+
+
+
+@pytest.mark.parametrize(
+    ("age_seconds", "expected_instruction_count"),
+    [
+        (MAX_ICT_SIGNAL_AGE_SECONDS - 0.1, 1),
+        (MAX_ICT_SIGNAL_AGE_SECONDS, 0),
+        (MAX_ICT_SIGNAL_AGE_SECONDS + 60.0, 0),
+    ],
+)
+def test_production_signal_generation_enforces_confirmation_expiry(
+    monkeypatch: pytest.MonkeyPatch,
+    age_seconds: float,
+    expected_instruction_count: int,
+) -> None:
+    from money_mintter.strategy.ict.adapter import _create_verified_acquisition_result
+
+    as_of = datetime(2026, 6, 2, 15, 0, tzinfo=timezone.utc)
+    signal_time = (as_of - timedelta(seconds=age_seconds)).astimezone(
+        ZoneInfo("America/Chicago")
+    )
+    raw = {
+        "side": "bull",
+        "ns": int(signal_time.timestamp() * 1_000_000_000),
+        "ep_close": 100.0,
+        "ep_zone": 100.0,
+        "sp": 98.0,
+        "sp_struct": 98.0,
+        "score": 3,
+        "zt": "disp_fvg",
+        "zone_top": 101.0,
+        "zone_bot": 99.0,
+        "time": signal_time,
+        "close_confirmed": True,
+        "c1_b1_idx": 0,
+        "bar_idx": 0,
+        "c1_close": 100.0,
+        "c1_high": 101.0,
+        "c1_low": 99.0,
+        "c1_open": 99.5,
+    }
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.gen_sweep_entries_enriched",
+        lambda *args, **kwargs: [raw],
+    )
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.apply_entry_mode",
+        lambda *args, **kwargs: {
+            "time": signal_time,
+            "zone_top": 101.0,
+            "zone_bot": 99.0,
+            "entry": 100.0,
+            "stop": 98.0,
+            "risk_pts": 2.0,
+            "score": 3,
+            "rr": 1.7,
+        },
+    )
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.bar_trading_date",
+        lambda _moment: dt_date(2026, 6, 2),
+    )
+
+    t_start = datetime(2026, 6, 2, 13, 30, tzinfo=timezone.utc)
+    b1 = tuple(
+        Candle(
+            symbol="AAPL",
+            timestamp=t_start + timedelta(minutes=i),
+            open=100.0,
+            high=101.0,
+            low=99.0,
+            close=100.5,
+            volume=1000.0,
+        )
+        for i in range(10)
+    )
+    b5 = tuple(
+        Candle(
+            symbol="AAPL",
+            timestamp=t_start + timedelta(minutes=i * 5),
+            open=100.0,
+            high=102.0,
+            low=98.0,
+            close=101.0,
+            volume=5000.0,
+        )
+        for i in range(2)
+    )
+    acq = _create_verified_acquisition_result(
+        symbol="AAPL",
+        b1_candles=b1,
+        b5_candles=b5,
+        feed="iex",
+        b1_success=True,
+        b5_success=True,
+    )
+    diagnostics: dict[str, int] = {}
+
+    _, instructions = generate_production_ict_signals(
+        acq,
+        as_of,
+        evaluation_dates=None,
+        diagnostics=diagnostics,
+    )
+
+    assert len(instructions) == expected_instruction_count
+    assert diagnostics["expired_signal_count"] == int(
+        age_seconds >= MAX_ICT_SIGNAL_AGE_SECONDS
+    )
 
 
 def test_production_ict_ifvg_time_restriction(monkeypatch: pytest.MonkeyPatch) -> None:

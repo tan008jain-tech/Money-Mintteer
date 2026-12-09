@@ -36,7 +36,12 @@ from money_mintter.core.selector import select_layer4_candidates
 from money_mintter.domain import Side
 from money_mintter.strategy import Candle, LiquiditySweepReversalStrategy, MultiTimeframeSeries, StrategyConfig, Timeframe
 from money_mintter.strategy.ict.acquisition import fetch_ict_market_data
-from money_mintter.strategy.ict.integration import generate_production_ict_signals, ICTDeduplicationTracker, ICTExecutionInstruction
+from money_mintter.strategy.ict.integration import (
+    generate_production_ict_signals,
+    ICTDeduplicationTracker,
+    ICTExecutionInstruction,
+    MAX_ICT_SIGNAL_AGE_SECONDS,
+)
 from money_mintter.strategy.timeframes import _resample
 
 
@@ -1528,11 +1533,11 @@ class LivePortfolioManager:
         buying_power: float | None = None,
         execution_time_utc: datetime | None = None,
     ) -> int:
-        """Submit at most one instruction per symbol within combined position/order/pending capacity.
+        """Submit the newest eligible instruction per symbol within portfolio capacity.
 
-        Occupied symbols reserve one portfolio slot and one conservative per-trade risk
-        budget. Candidates retain incoming priority; a candidate rejected before broker
-        submission does not consume a slot.
+        Symbol order is preserved from the scanner; instructions within each symbol are
+        considered newest-first. A pre-submission rejection does not consume that symbol's
+        opportunity, while an attempted broker submission blocks same-symbol retries.
         """
         orders_sent = 0
         self.last_submit_failures = 0
@@ -1563,6 +1568,36 @@ class LivePortfolioManager:
         if dedup_tracker is not None:
             occupied_symbols.update(normalize_symbol(symbol) for symbol in dedup_tracker.pending_symbols)
 
+        # Preserve the scanner's first-seen symbol order, but inspect each symbol's
+        # instructions newest-first. This prevents an old setup from hiding a newer one
+        # without changing the cross-symbol Layer 4 priority.
+        grouped_instructions: dict[str, list[ICTExecutionInstruction]] = {}
+        for instruction in instructions:
+            instruction_symbol = str(getattr(instruction, "symbol", "") or "").strip()
+            group_key = normalize_symbol(instruction_symbol)
+            grouped_instructions.setdefault(group_key, []).append(instruction)
+
+        def _instruction_order_key(instruction: ICTExecutionInstruction) -> tuple[datetime, int]:
+            signal_time = getattr(instruction, "timestamp", None)
+            if (
+                isinstance(signal_time, datetime)
+                and signal_time.tzinfo is not None
+                and signal_time.utcoffset() is not None
+            ):
+                timestamp_key = signal_time.astimezone(timezone.utc)
+            else:
+                timestamp_key = datetime.min.replace(tzinfo=timezone.utc)
+            try:
+                timestamp_ns_key = int(getattr(instruction, "timestamp_ns", 0) or 0)
+            except (TypeError, ValueError):
+                timestamp_ns_key = 0
+            return timestamp_key, timestamp_ns_key
+
+        ordered_instructions: list[ICTExecutionInstruction] = []
+        for symbol_instructions in grouped_instructions.values():
+            symbol_instructions.sort(key=_instruction_order_key, reverse=True)
+            ordered_instructions.extend(symbol_instructions)
+
         max_positions = settings.max_open_positions
         slots_remaining = max(0, max_positions - len(occupied_symbols))
         if slots_remaining <= 0:
@@ -1589,8 +1624,7 @@ class LivePortfolioManager:
         )
 
         eligible: list[ICTExecutionInstruction] = []
-        seen_batch_symbols: set[str] = set()
-        for inst in instructions:
+        for inst in ordered_instructions:
             signal_time = getattr(inst, "timestamp", None)
             if (
                 not isinstance(signal_time, datetime)
@@ -1611,6 +1645,14 @@ class LivePortfolioManager:
                     f"Skipping {getattr(inst, 'symbol', 'UNKNOWN')}: ICT signal timestamp is "
                     f"{abs(signal_age_seconds):.2f}s in the future "
                     "[REJECTED_FUTURE_ICT_SIGNAL_TIMESTAMP]"
+                )
+                continue
+            if signal_age_seconds >= MAX_ICT_SIGNAL_AGE_SECONDS:
+                self.logger.info(
+                    f"Skipping {getattr(inst, 'symbol', 'UNKNOWN')}: ICT signal age "
+                    f"{signal_age_seconds:.2f}s reaches the "
+                    f"{MAX_ICT_SIGNAL_AGE_SECONDS:.0f}s expiry "
+                    "[REJECTED_EXPIRED_ICT_SIGNAL]"
                 )
                 continue
 
@@ -1634,27 +1676,22 @@ class LivePortfolioManager:
             ):
                 continue
 
-            # Preserve current scanner/integration ordering; do not invent an ICT ranking rule.
-            if norm_sym in seen_batch_symbols:
-                self.logger.info(
-                    f"Skipping additional instruction for {sym}: one instruction per symbol per batch."
-                )
-                continue
-
             risk_per_share = abs(inst.entry_price - inst.stop_price)
             if risk_per_share <= 0:
                 self.logger.info(f"Skipping {sym}: risk per share <= 0")
                 continue
 
-            seen_batch_symbols.add(norm_sym)
             eligible.append(inst)
 
+        attempted_symbols: set[str] = set()
         for inst in eligible:
             if slots_remaining <= 0:
                 break
 
             sym = inst.symbol
             norm_sym = normalize_symbol(sym)
+            if norm_sym in attempted_symbols:
+                continue
             signal_entry_price = float(inst.entry_price)
             side_val = inst.side
             execution_quote = self._get_execution_quote(
@@ -1708,8 +1745,12 @@ class LivePortfolioManager:
                 )
                 continue
 
+            configured_position_cap_pct = min(
+                settings.max_position_pct,
+                settings.max_single_position_pct,
+            )
             notional_cap = min(
-                settings.max_single_position_pct * account_equity,
+                configured_position_cap_pct * account_equity,
                 free_capital / slots_remaining if slots_remaining > 0 else 0.0,
             )
             if curr_price <= 0 or notional_cap < curr_price:
@@ -1834,6 +1875,7 @@ class LivePortfolioManager:
                 if dedup_tracker is not None:
                     dedup_tracker.mark_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
 
+                attempted_symbols.add(norm_sym)
                 submission_attempted = True
                 submitted_order = self.trading_client.submit_order(order_req)
                 if self.order_journal is not None:

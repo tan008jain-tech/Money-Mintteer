@@ -467,6 +467,52 @@ def _execution_instruction(
 
 
 
+def test_ict_position_notional_respects_stricter_configured_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("MAX_POSITION_PCT", "20")
+    monkeypatch.setenv("MAX_SINGLE_POSITION_PCT", "90")
+    monkeypatch.setenv("MAX_PORTFOLIO_RISK_PCT", "3")
+    logger = logging.getLogger("ict_position_cap")
+    submitted: list[object] = []
+
+    class RecordingBroker:
+        def submit_order(self, request):
+            submitted.append(request)
+            return type(
+                "Order",
+                (),
+                {"order_class": "bracket", "legs": [1, 2], "id": "cap-test"},
+            )()
+
+    equity = 100_000.0
+    manager = LivePortfolioManager(
+        RecordingBroker(),
+        logger,
+        stock_client=FakeQuoteClient({"AAPL": 100.0}),
+    )
+    settings = Settings()
+    instruction = _execution_instruction(
+        "AAPL",
+        entry=100.0,
+        stop=98.0,
+        target=105.0,
+    )
+
+    sent = manager.submit_ict_instructions(
+        [instruction],
+        locked_symbols=set(),
+        account_equity=equity,
+        settings=settings,
+        buying_power=equity,
+    )
+
+    assert sent == 1
+    assert len(submitted) == 1
+    # The 20% general cap is stricter than the 90% single-position cap.
+    assert submitted[0].qty * 100.01 <= equity * 0.20
+
+
 @pytest.mark.parametrize(
     ("b1_age_minutes", "b5_age_minutes", "expected_instruction_count"),
     [
@@ -475,6 +521,7 @@ def _execution_instruction(
         (1, 10, 0),  # 5m stream is stale even though 1m is fresh
     ],
 )
+
 def test_scanner_uses_timeframe_specific_ict_freshness_gates(
     monkeypatch: pytest.MonkeyPatch,
     b1_age_minutes: int,
@@ -585,8 +632,9 @@ def test_pending_orders_consume_capacity_and_duplicate_symbols_are_filtered(monk
     # Only two slots remain, and the second AAPL instruction cannot use another slot.
     assert sent == 2
     assert submitted == ["AAPL", "MSFT"]
-    assert tracker.is_executed("AAPL", "bull", "disp_fvg", 101.0, 99.0)
-    assert not tracker.is_executed("AAPL", "bull", "disp_fvg", 102.0, 100.0)
+    # The newest eligible AAPL setup is used; cross-symbol scanner order stays unchanged.
+    assert not tracker.is_executed("AAPL", "bull", "disp_fvg", 101.0, 99.0)
+    assert tracker.is_executed("AAPL", "bull", "disp_fvg", 102.0, 100.0)
     assert tracker.is_executed("MSFT", "bull", "disp_fvg", 101.0, 99.0)
 
 

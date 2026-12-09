@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass, field
-from datetime import datetime, date as dt_date
+from datetime import datetime, date as dt_date, timezone
+from math import isfinite
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
@@ -39,6 +40,9 @@ class DiagnosticICTSignal:
 # Direct external calls to the underlying original strategy bypass this lock;
 # universal thread safety is not claimed.
 _ICT_LOCK = threading.RLock()
+
+# Production ICT close-entry instructions expire five minutes after confirmation.
+MAX_ICT_SIGNAL_AGE_SECONDS = 300.0
 
 
 def run_ict_integration(
@@ -203,9 +207,12 @@ def generate_production_ict_signals(
     - Calls gen_sweep_entries_enriched() ONCE per session with b5[:de5] boundary.
     - Applies MODE_CLOSE_ENTRY with zero slip (0.0) and infinite max risk (inf) without mutating globals.
     - Enforces IFVG time restriction (skip before 9:00 CT) based on final signal time.
-    - Forces production baseline RR = 1.1 and calculates target price.
+    - Enforces production signal freshness and preserves the confluence-derived RR from the entry-mode signal.
     - Enforces persistent timestamp and zone lifecycle deduplication via dedup_tracker (distinguishing discovery/generation from execution).
     """
+    if as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("Production ICT requires a timezone-aware evaluation timestamp.")
+
     acquisition_feed = str(
         getattr(acquisition_result.feed, "value", acquisition_result.feed)
     ).strip().lower()
@@ -239,6 +246,8 @@ def generate_production_ict_signals(
     symbol = acquisition_result.symbol
     raw_entries_count = 0
     entry_mode_passes_count = 0
+    expired_signal_count = 0
+    future_signal_count = 0
 
     with _ICT_LOCK:
         for d in target_dates:
@@ -286,8 +295,29 @@ def generate_production_ict_signals(
                     continue
                 entry_mode_passes_count += 1
 
-                # Inspect resulting signal's time for IFVG time restriction (skip before 9:00 CT)
-                sig_time = sig["time"]
+                # The entry-mode timestamp is the completed 1m confirmation time.
+                sig_time = sig.get("time")
+                if (
+                    not isinstance(sig_time, datetime)
+                    or sig_time.tzinfo is None
+                    or sig_time.utcoffset() is None
+                ):
+                    continue
+
+                # Historical evaluation is test-only. The live production path must
+                # never turn an old same-session confirmation into a new market order.
+                if not _allow_historical_evaluation:
+                    signal_age_seconds = (
+                        as_of.astimezone(timezone.utc)
+                        - sig_time.astimezone(timezone.utc)
+                    ).total_seconds()
+                    if signal_age_seconds < 0:
+                        future_signal_count += 1
+                        continue
+                    if signal_age_seconds >= MAX_ICT_SIGNAL_AGE_SECONDS:
+                        expired_signal_count += 1
+                        continue
+
                 if zone_type == "ifvg" and (sig_time.hour < 9 or (sig_time.hour == 9 and sig_time.minute < 0)):
                     continue
 
@@ -307,8 +337,12 @@ def generate_production_ict_signals(
                 risk_pts = sig["risk_pts"]
                 entry_price = sig["entry"]
                 stop_price = sig["stop"]
-                # Fixed production RR = 1.1 regardless of diagnostic score
-                rr = 1.1
+                try:
+                    rr = float(sig["rr"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if not isfinite(rr) or rr <= 0:
+                    continue
                 target_price = entry_price + risk_pts * rr * direction
 
                 instructions.append(
@@ -333,5 +367,7 @@ def generate_production_ict_signals(
     if diagnostics is not None:
         diagnostics["raw_entries_count"] = raw_entries_count
         diagnostics["entry_mode_passes_count"] = entry_mode_passes_count
+        diagnostics["expired_signal_count"] = expired_signal_count
+        diagnostics["future_signal_count"] = future_signal_count
 
     return adapter_result, tuple(instructions)

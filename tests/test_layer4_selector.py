@@ -42,7 +42,7 @@ def test_invalid_or_non_finite_volume_triggers_fallback() -> None:
     selected = select_layer4_candidates(["AAPL"], {"AAPL": bars}, max_candidates=8)
     assert len(selected) == 1
     assert selected[0].has_activity_baseline is False
-    assert pytest.approx(selected[0].score, rel=1e-5) == selected[0].s_move
+    assert pytest.approx(selected[0].score, rel=1e-5) == 0.70 * selected[0].s_move
 
 
 @pytest.mark.parametrize("invalid_vol", [float("nan"), float("inf"), float("-inf"), -500.0])
@@ -71,7 +71,7 @@ def test_baseline_volume_nan_inf_negative_makes_baseline_unavailable(invalid_vol
     selected = select_layer4_candidates(["AAPL"], {"AAPL": bars}, max_candidates=8)
     assert len(selected) == 1
     assert selected[0].has_activity_baseline is False
-    assert pytest.approx(selected[0].score, rel=1e-5) == selected[0].s_move
+    assert pytest.approx(selected[0].score, rel=1e-5) == 0.70 * selected[0].s_move
 
 
 @pytest.mark.parametrize("invalid_curr_vol", [float("nan"), float("-inf"), -1.0])
@@ -93,7 +93,65 @@ def test_current_bar_volume_nan_inf_negative_triggers_fallback(invalid_curr_vol:
     selected = select_layer4_candidates(["AAPL"], {"AAPL": bars}, max_candidates=8)
     assert len(selected) == 1
     assert selected[0].has_activity_baseline is False
-    assert pytest.approx(selected[0].score, rel=1e-5) == selected[0].s_move
+    assert pytest.approx(selected[0].score, rel=1e-5) == 0.70 * selected[0].s_move
+
+
+
+def test_missing_activity_baseline_only_removes_that_candidates_activity_bonus() -> None:
+    start = datetime(2026, 10, 1, 9, 30, tzinfo=timezone.utc)
+
+    def make_bars(symbol: str, current_volume: float):
+        bars = [
+            Candle(
+                symbol,
+                start + timedelta(minutes=i),
+                100.0,
+                101.0,
+                99.0,
+                100.0,
+                1000.0,
+            )
+            for i in range(20)
+        ]
+        if math.isfinite(current_volume):
+            bars.append(
+                Candle(
+                    symbol,
+                    start + timedelta(minutes=20),
+                    100.0,
+                    106.0,
+                    100.0,
+                    103.0,
+                    current_volume,
+                )
+            )
+        else:
+            missing_activity_bar = MagicMock()
+            missing_activity_bar.symbol = symbol
+            missing_activity_bar.timestamp = start + timedelta(minutes=20)
+            missing_activity_bar.open = 100.0
+            missing_activity_bar.high = 106.0
+            missing_activity_bar.low = 100.0
+            missing_activity_bar.close = 103.0
+            missing_activity_bar.volume = current_volume
+            bars.append(missing_activity_bar)
+        return bars
+
+    selected = select_layer4_candidates(
+        ["AAPL", "MSFT"],
+        {
+            "AAPL": make_bars("AAPL", 4000.0),
+            "MSFT": make_bars("MSFT", float("inf")),
+        },
+        max_candidates=8,
+    )
+    by_symbol = {candidate.symbol: candidate for candidate in selected}
+
+    assert by_symbol["AAPL"].has_activity_baseline is True
+    assert by_symbol["MSFT"].has_activity_baseline is False
+    assert by_symbol["AAPL"].score == pytest.approx(1.0)
+    assert by_symbol["MSFT"].score == pytest.approx(0.70 * by_symbol["MSFT"].s_move)
+    assert selected[0].symbol == "AAPL"
 
 
 def test_baseline_crossing_session_boundary_is_unavailable() -> None:

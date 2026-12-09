@@ -75,8 +75,9 @@ def select_layer4_candidates(
     - Movement eligibility: valid q1 >= 1.5 OR valid q3 >= 2.5.
     - S1 = min(1, q1/3), S3 = min(1, q3/5), S_move = max(valid S1, valid S3).
     - S_act = min(1, (current_volume / baseline_volume) / 4) when baseline is positive, finite and valid.
-    - Global fallback: If any eligible candidate lacks a valid activity baseline, use range-only ranking
-      consistently for the entire set: S_rank = S_move. Otherwise S_rank = 0.30 * S_act + 0.70 * S_move.
+    - Candidate-local fallback: Use S_rank = 0.30 * S_act + 0.70 * S_move when activity is valid.
+      If a candidate has no valid activity baseline, it receives no activity bonus: S_rank = 0.70 * S_move.
+      Missing activity for one candidate must not remove activity information from every other candidate.
     - Rank descending by score, break ties alphabetically by symbol, return at most min(max_candidates, 8) without padding.
     """
     if max_candidates <= 0 or not daily_pool or not bars_dict:
@@ -86,7 +87,6 @@ def select_layer4_candidates(
     unique_pool = list(dict.fromkeys(daily_pool))
 
     eligible_records: list[dict[str, object]] = []
-    any_missing_activity_baseline = False
 
     for symbol in unique_pool:
         if symbol not in bars_dict:
@@ -121,9 +121,6 @@ def select_layer4_candidates(
                 if isfinite(s_act):
                     has_act = True
 
-        if not has_act:
-            any_missing_activity_baseline = True
-
         eligible_records.append({
             "symbol": symbol,
             "q1": q1,
@@ -145,10 +142,9 @@ def select_layer4_candidates(
         q3 = rec["q3"]
         has_act = rec["has_act"]
 
-        if any_missing_activity_baseline:
-            score = s_move
-        else:
-            score = 0.30 * (s_act if s_act is not None else 0.0) + 0.70 * s_move
+        # Missing activity data earns no activity bonus for this candidate only.
+        # It must not silently switch the entire candidate set to movement-only ranking.
+        score = 0.30 * (s_act if s_act is not None else 0.0) + 0.70 * s_move
 
         results.append(
             Layer4CandidateScore(

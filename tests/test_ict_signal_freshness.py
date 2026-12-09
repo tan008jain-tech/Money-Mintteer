@@ -9,7 +9,11 @@ import pytest
 from money_mintter.config import Settings
 from money_mintter.core.live_bot import LivePortfolioManager
 from money_mintter.domain import Side
-from money_mintter.strategy.ict.integration import ICTExecutionInstruction, ICTDeduplicationTracker
+from money_mintter.strategy.ict.integration import (
+    ICTExecutionInstruction,
+    ICTDeduplicationTracker,
+    MAX_ICT_SIGNAL_AGE_SECONDS,
+)
 
 
 class QuoteClient:
@@ -32,9 +36,11 @@ class QuoteClient:
 class Broker:
     def __init__(self) -> None:
         self.submissions = 0
+        self.requests = []
 
     def submit_order(self, request):
         self.submissions += 1
+        self.requests.append(request)
         return SimpleNamespace(
             id="parent-order",
             client_order_id=getattr(request, "client_order_id", None),
@@ -43,20 +49,28 @@ class Broker:
         )
 
 
-def _instruction(timestamp: datetime) -> ICTExecutionInstruction:
+def _instruction(
+    timestamp: datetime,
+    *,
+    entry: float = 100.0,
+    stop: float = 98.0,
+    target: float = 105.0,
+    zone_top: float = 101.0,
+    zone_bot: float = 99.0,
+) -> ICTExecutionInstruction:
     return ICTExecutionInstruction(
         symbol="AAPL",
         side=Side.BUY,
-        entry_price=100.0,
-        stop_price=98.0,
-        target_price=105.0,
-        risk_pts=2.0,
+        entry_price=entry,
+        stop_price=stop,
+        target_price=target,
+        risk_pts=abs(entry - stop),
         timestamp=timestamp,
         timestamp_ns=1_000_000,
         zone_type="disp_fvg",
         score=1,
-        zone_top=101.0,
-        zone_bot=99.0,
+        zone_top=zone_top,
+        zone_bot=zone_bot,
         reason="signal_freshness_test",
     )
 
@@ -91,8 +105,11 @@ def test_fresh_ict_instruction_can_reach_broker(age_seconds: float, monkeypatch)
     assert broker.submissions == 1
 
 
-@pytest.mark.parametrize("age_seconds", [300.0, 301.0, 900.0, 3600.0, 14_400.0])
-def test_older_ict_instruction_can_reach_broker_when_live_checks_pass(
+@pytest.mark.parametrize(
+    "age_seconds",
+    [MAX_ICT_SIGNAL_AGE_SECONDS, 301.0, 900.0, 3600.0, 14_400.0],
+)
+def test_expired_ict_instruction_is_rejected_before_quote_or_submit(
     age_seconds: float,
     monkeypatch,
 ) -> None:
@@ -108,9 +125,59 @@ def test_older_ict_instruction_can_reach_broker_when_live_checks_pass(
         execution_time_utc=now,
     )
 
+    assert sent == 0
+    assert quotes.calls == 0
+    assert broker.submissions == 0
+
+
+def test_newest_valid_instruction_for_symbol_is_selected_first(monkeypatch) -> None:
+    monkeypatch.setenv("MAX_PORTFOLIO_RISK_PCT", "3")
+    now = datetime.now(timezone.utc)
+    manager, _quotes, broker = _manager()
+    older = _instruction(
+        now - timedelta(seconds=180), target=105.0, zone_top=101.0, zone_bot=99.0
+    )
+    newer = _instruction(
+        now - timedelta(seconds=30), target=106.0, zone_top=102.0, zone_bot=100.0
+    )
+
+    sent = manager.submit_ict_instructions(
+        [older, newer],
+        set(),
+        100_000.0,
+        Settings(),
+        execution_time_utc=now,
+    )
+
     assert sent == 1
-    assert quotes.calls == 1
     assert broker.submissions == 1
+    assert broker.requests[0].take_profit.limit_price == pytest.approx(106.0)
+
+
+def test_rejected_newest_instruction_does_not_consume_symbol_opportunity(monkeypatch) -> None:
+    monkeypatch.setenv("MAX_PORTFOLIO_RISK_PCT", "3")
+    now = datetime.now(timezone.utc)
+    manager, _quotes, broker = _manager()
+    older = _instruction(
+        now - timedelta(seconds=120), entry=100.0, stop=98.0, target=105.0,
+        zone_top=101.0, zone_bot=99.0,
+    )
+    newer = _instruction(
+        now - timedelta(seconds=20), entry=110.0, stop=108.0, target=115.0,
+        zone_top=111.0, zone_bot=109.0,
+    )
+
+    sent = manager.submit_ict_instructions(
+        [older, newer],
+        set(),
+        100_000.0,
+        Settings(),
+        execution_time_utc=now,
+    )
+
+    assert sent == 1
+    assert broker.submissions == 1
+    assert broker.requests[0].take_profit.limit_price == pytest.approx(105.0)
 
 
 def test_future_ict_instruction_is_rejected_before_quote_or_submit() -> None:
@@ -163,7 +230,7 @@ def test_naive_execution_time_fails_closed() -> None:
     assert broker.submissions == 0
 
 
-def test_old_signal_still_fails_when_live_quote_exceeds_price_deviation() -> None:
+def test_fresh_signal_still_fails_when_live_quote_exceeds_price_deviation() -> None:
     now = datetime.now(timezone.utc)
     manager, quotes, broker = _manager()
     tracker = ICTDeduplicationTracker()
@@ -178,7 +245,7 @@ def test_old_signal_still_fails_when_live_quote_exceeds_price_deviation() -> Non
     }
 
     sent = manager.submit_ict_instructions(
-        [_instruction(now - timedelta(hours=2))],
+        [_instruction(now - timedelta(seconds=60))],
         set(),
         100_000.0,
         Settings(),
@@ -192,7 +259,7 @@ def test_old_signal_still_fails_when_live_quote_exceeds_price_deviation() -> Non
     assert not tracker.is_pending("AAPL", "bull", "disp_fvg", 101.0, 99.0)
 
 
-def test_old_instruction_still_requires_a_fresh_execution_quote() -> None:
+def test_fresh_instruction_still_requires_a_fresh_execution_quote() -> None:
     now = datetime.now(timezone.utc)
     manager, _quotes, broker = _manager()
     manager.stock_client.get_stock_latest_quote = lambda request: {
@@ -204,7 +271,7 @@ def test_old_instruction_still_requires_a_fresh_execution_quote() -> None:
     }
 
     sent = manager.submit_ict_instructions(
-        [_instruction(now - timedelta(hours=2))],
+        [_instruction(now - timedelta(seconds=60))],
         set(),
         100_000.0,
         Settings(),
