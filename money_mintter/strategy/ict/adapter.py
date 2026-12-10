@@ -24,6 +24,11 @@ class ICTAcquisitionResult:
     b1_success: bool
     b5_success: bool
     error_message: str | None = None
+    daily_candles: tuple[Candle, ...] = ()
+    four_hour_candles: tuple[Candle, ...] = ()
+    one_hour_candles: tuple[Candle, ...] = ()
+    higher_timeframes_requested: bool = False
+    higher_timeframes_success: bool = False
     _token: Any = None
 
 
@@ -35,6 +40,11 @@ def _create_verified_acquisition_result(
     b1_success: bool,
     b5_success: bool,
     error_message: str | None = None,
+    daily_candles: tuple[Candle, ...] = (),
+    four_hour_candles: tuple[Candle, ...] = (),
+    one_hour_candles: tuple[Candle, ...] = (),
+    higher_timeframes_requested: bool = False,
+    higher_timeframes_success: bool = False,
 ) -> ICTAcquisitionResult:
     """
     Internal factory for creating verified ICTAcquisitionResult with module-private token.
@@ -49,6 +59,11 @@ def _create_verified_acquisition_result(
         b1_success=b1_success,
         b5_success=b5_success,
         error_message=error_message,
+        daily_candles=daily_candles,
+        four_hour_candles=four_hour_candles,
+        one_hour_candles=one_hour_candles,
+        higher_timeframes_requested=higher_timeframes_requested,
+        higher_timeframes_success=higher_timeframes_success,
         _token=_TRUSTED_ACQUISITION_TOKEN,
     )
 
@@ -69,6 +84,10 @@ class ICTAdapterResult:
     api_success: bool
     source_coverage_known: bool
     b15_coverage: tuple[dict[str, Any], ...] = ()
+    daily: tuple[dict[str, Any], ...] = ()
+    four_hour: tuple[dict[str, Any], ...] = ()
+    one_hour: tuple[dict[str, Any], ...] = ()
+    higher_timeframes_available: bool = False
 
 
 def dt_to_ns(dt: datetime) -> int:
@@ -177,13 +196,43 @@ def adapt_market_data(
     if not acquisition_result.b5_candles:
         raise ValueError("Dataset completeness rejection: 5m stream is empty despite successful acquisition.")
 
+    if (
+        acquisition_result.higher_timeframes_requested
+        and not acquisition_result.higher_timeframes_success
+    ):
+        raise ValueError(
+            "Dataset completeness rejection: required 1H/4H/Daily hierarchy acquisition failed."
+        )
+
     symbol = acquisition_result.symbol
     v_b1 = _validate_and_sort_candles(acquisition_result.b1_candles, symbol)
     v_b5 = _validate_and_sort_candles(acquisition_result.b5_candles, symbol)
 
+    v_daily: tuple[Candle, ...] = ()
+    v_four_hour: tuple[Candle, ...] = ()
+    v_one_hour: tuple[Candle, ...] = ()
+    if acquisition_result.higher_timeframes_requested:
+        v_daily = _validate_and_sort_candles(acquisition_result.daily_candles, symbol)
+        v_four_hour = _validate_and_sort_candles(acquisition_result.four_hour_candles, symbol)
+        v_one_hour = _validate_and_sort_candles(acquisition_result.one_hour_candles, symbol)
+        if not v_daily or not v_four_hour or not v_one_hour:
+            raise ValueError(
+                "Dataset completeness rejection: 1H, 4H and Daily candles are all required."
+            )
+
     # Apply lookahead protection independently
     filtered_b1 = _apply_lookahead_filter(v_b1, 1, as_of)
     filtered_b5 = _apply_lookahead_filter(v_b5, 5, as_of)
+    filtered_daily = _apply_lookahead_filter(v_daily, 1440, as_of)
+    filtered_four_hour = _apply_lookahead_filter(v_four_hour, 240, as_of)
+    filtered_one_hour = _apply_lookahead_filter(v_one_hour, 60, as_of)
+
+    if acquisition_result.higher_timeframes_requested:
+        if not filtered_daily or not filtered_four_hour or not filtered_one_hour:
+            raise ValueError(
+                "Dataset completeness rejection: required higher-timeframe streams "
+                "contain no completed bars at the evaluation timestamp."
+            )
 
     # Dataset completeness validation: reject streams becoming empty after lookahead filtering
     if not filtered_b1:
@@ -200,6 +249,9 @@ def adapt_market_data(
     # Convert to ICT dictionaries
     b1_dicts = tuple(candle_to_ict_dict(c) for c in filtered_b1)
     b5_dicts = tuple(candle_to_ict_dict(c) for c in filtered_b5)
+    daily_dicts = tuple(candle_to_ict_dict(c) for c in filtered_daily)
+    four_hour_dicts = tuple(candle_to_ict_dict(c) for c in filtered_four_hour)
+    one_hour_dicts = tuple(candle_to_ict_dict(c) for c in filtered_one_hour)
     
     # Map 5m timestamps for fast constituency verification
     b5_timestamps = {c.timestamp for c in filtered_b5}
@@ -249,6 +301,12 @@ def adapt_market_data(
         max_closes.append(max(c.timestamp + timedelta(minutes=5) for c in filtered_b5))
     if b15_candles:
         max_closes.append(max(c.timestamp + timedelta(minutes=15) for c in b15_candles))
+    if filtered_daily:
+        max_closes.append(max(c.timestamp + timedelta(days=1) for c in filtered_daily))
+    if filtered_four_hour:
+        max_closes.append(max(c.timestamp + timedelta(hours=4) for c in filtered_four_hour))
+    if filtered_one_hour:
+        max_closes.append(max(c.timestamp + timedelta(hours=1) for c in filtered_one_hour))
     
     closed_at = max(max_closes) if max_closes else as_of
 
@@ -267,4 +325,8 @@ def adapt_market_data(
         api_success=True,
         source_coverage_known=False,
         b15_coverage=b15_coverage,
+        daily=daily_dicts,
+        four_hour=four_hour_dicts,
+        one_hour=one_hour_dicts,
+        higher_timeframes_available=acquisition_result.higher_timeframes_requested,
     )

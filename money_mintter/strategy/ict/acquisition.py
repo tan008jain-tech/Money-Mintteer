@@ -21,6 +21,8 @@ def fetch_ict_market_data(
     start: datetime,
     end: datetime,
     feed: str = "sip",
+    *,
+    include_higher_timeframes: bool = False,
 ) -> ICTAcquisitionResult:
     """
     Retrieve direct 1-minute and 5-minute equity candles using one explicitly
@@ -163,4 +165,111 @@ def fetch_ict_market_data(
         b1_success=effective_b1_success,
         b5_success=effective_b5_success,
         error_message=error_message,
+        **_fetch_higher_timeframe_kwargs(
+            stock_client=stock_client,
+            symbol=symbol,
+            start=start,
+            end=end,
+            feed_enum=feed_enum,
+            requested=include_higher_timeframes,
+        ),
     )
+
+
+def _fetch_higher_timeframe_kwargs(
+    *,
+    stock_client: StockHistoricalDataClient,
+    symbol: str,
+    start: datetime,
+    end: datetime,
+    feed_enum: DataFeed,
+    requested: bool,
+) -> dict[str, Any]:
+    """Fetch native 1H, 4H and Daily bars from the same explicit feed.
+
+    Each stream is paginated independently. A failure in any required higher
+    timeframe invalidates the complete HTF set; partial context is never
+    presented as a complete hierarchy.
+    """
+    if not requested:
+        return {
+            "higher_timeframes_requested": False,
+            "higher_timeframes_success": False,
+        }
+
+    requests = (
+        ("one_hour_candles", TimeFrame(1, TimeFrameUnit.Hour)),
+        ("four_hour_candles", TimeFrame(4, TimeFrameUnit.Hour)),
+        ("daily_candles", TimeFrame(1, TimeFrameUnit.Day)),
+    )
+    collected: dict[str, tuple[Candle, ...]] = {}
+
+    for field_name, timeframe in requests:
+        raw_bars: list[Any] = []
+        page_token = None
+        try:
+            while True:
+                request = StockBarsRequest(
+                    symbol_or_symbols=symbol,
+                    timeframe=timeframe,
+                    start=start,
+                    end=end,
+                    feed=feed_enum,
+                    page_token=page_token,
+                )
+                response = stock_client.get_stock_bars(request)
+                response_data = getattr(response, "data", {}) or {}
+                for response_symbol, response_bars in response_data.items():
+                    matches = (
+                        response_symbol == symbol
+                        or isinstance(response_symbol, (list, tuple))
+                        and symbol in response_symbol
+                    )
+                    if matches:
+                        raw_bars.extend(response_bars or [])
+                page_token = getattr(response, "next_page_token", None)
+                if not page_token:
+                    break
+
+            candles: list[Candle] = []
+            for bar in raw_bars:
+                timestamp = bar.timestamp
+                if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+                    raise ValueError(
+                        f"naive timestamp in {field_name} response for {symbol}: {timestamp}"
+                    )
+                candles.append(
+                    Candle(
+                        symbol=symbol,
+                        timestamp=timestamp.astimezone(timezone.utc),
+                        open=float(bar.open),
+                        high=float(bar.high),
+                        low=float(bar.low),
+                        close=float(bar.close),
+                        volume=float(bar.volume),
+                    )
+                )
+            validated = _validate_and_sort_candles(candles, symbol)
+            if not validated:
+                raise ValueError(f"empty {field_name} stream for {symbol}")
+            collected[field_name] = validated
+        except Exception as exc:
+            logger.error(
+                f"[ICT Acquisition] Higher-timeframe SIP request failed for "
+                f"{symbol}: {field_name} ({timeframe}): {exc}"
+            )
+            return {
+                "daily_candles": (),
+                "four_hour_candles": (),
+                "one_hour_candles": (),
+                "higher_timeframes_requested": True,
+                "higher_timeframes_success": False,
+            }
+
+    return {
+        "daily_candles": collected["daily_candles"],
+        "four_hour_candles": collected["four_hour_candles"],
+        "one_hour_candles": collected["one_hour_candles"],
+        "higher_timeframes_requested": True,
+        "higher_timeframes_success": True,
+    }

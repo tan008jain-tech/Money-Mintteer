@@ -824,6 +824,7 @@ class MarketScanner:
                     acq_result = fetch_ict_market_data(
                         self.stock_client, clean_symbol, start_dt, now_utc,
                         feed=getattr(self.data_feed, "value", str(self.data_feed)).lower(),
+                        include_higher_timeframes=True,
                     )
                     if not (acq_result.b1_success and acq_result.b5_success):
                         self.ict_errors += 1
