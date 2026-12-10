@@ -16,6 +16,7 @@ from money_mintter.strategy.ict.integration import (
     ICTExecutionInstruction,
     ICTDeduplicationTracker,
     MAX_ICT_SIGNAL_AGE_SECONDS,
+    select_opposing_liquidity_target,
 )
 import money_mintter.strategy.ict.backtest_entry_modes as bem
 from money_mintter.strategy.ict.v106_dynamic_rr_zone_entry import _G, INST
@@ -259,6 +260,10 @@ def test_generate_production_ict_signals_execution(monkeypatch: pytest.MonkeyPat
         return [mock_raw_signal]
 
     monkeypatch.setattr("money_mintter.strategy.ict.integration.gen_sweep_entries_enriched", mock_gen_sweep_entries)
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.get_liquidity_levels",
+        lambda *args, **kwargs: [(104.0, "previous_session_high"), (106.0, "asia_high")],
+    )
 
     mock_entry_signal = {
         "time": datetime(2026, 6, 2, 10, 0, tzinfo=ZoneInfo("America/Chicago")),
@@ -291,8 +296,11 @@ def test_generate_production_ict_signals_execution(monkeypatch: pytest.MonkeyPat
     assert inst.side == Side.BUY
     assert inst.entry_price == 100.0
     assert inst.stop_price == 98.0
-    # Production preserves the confluence-derived 1.7R from the entry-mode signal.
-    assert inst.target_price == pytest.approx(100.0 + 2.0 * 1.7)
+    # The nearest opposing liquidity level is the target, not a synthetic R multiple.
+    assert inst.target_price == pytest.approx(104.0)
+    assert inst.target_source == "previous_session_high"
+    assert inst.reward_risk == pytest.approx(2.0)
+    assert "liquidity_target_previous_session_high" in inst.reason
     assert inst.risk_pts == 2.0
     assert inst.zone_type == "disp_fvg"
     assert inst.is_diagnostic is False
@@ -358,6 +366,10 @@ def test_production_signal_generation_enforces_confirmation_expiry(
     monkeypatch.setattr(
         "money_mintter.strategy.ict.integration.bar_trading_date",
         lambda _moment: dt_date(2026, 6, 2),
+    )
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.get_liquidity_levels",
+        lambda *args, **kwargs: [(104.0, "test_opposing_high")],
     )
 
     t_start = as_of - timedelta(minutes=120)
@@ -458,6 +470,10 @@ def test_production_ict_ifvg_time_restriction(monkeypatch: pytest.MonkeyPatch) -
         return [raw_early, raw_late]
 
     monkeypatch.setattr("money_mintter.strategy.ict.integration.gen_sweep_entries_enriched", mock_gen_sweep_entries)
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.get_liquidity_levels",
+        lambda *args, **kwargs: [(104.0, "test_opposing_high")],
+    )
 
     tz_utc = timezone.utc
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
@@ -987,3 +1003,64 @@ def test_1m_fvg_zone_proximity_is_configurable() -> None:
 
     assert legacy == (None, None)
     assert equity_scaled == (121.25, 5)
+
+
+
+def test_nearest_opposing_liquidity_target_for_long_and_short() -> None:
+    long_target = select_opposing_liquidity_target(
+        [(97.0, "below"), (103.0, "nearest_high"), (105.0, "farther_high")],
+        "bull",
+        entry_price=100.0,
+        stop_price=98.0,
+    )
+    short_target = select_opposing_liquidity_target(
+        [(95.0, "farther_low"), (97.0, "nearest_low"), (103.0, "above")],
+        "bear",
+        entry_price=100.0,
+        stop_price=102.0,
+    )
+
+    assert long_target == pytest.approx((103.0, "nearest_high", 1.5))
+    assert short_target == pytest.approx((97.0, "nearest_low", 1.5))
+
+
+def test_liquidity_target_rejects_nearest_level_with_insufficient_reward_risk() -> None:
+    selected = select_opposing_liquidity_target(
+        [(100.75, "near_high"), (105.0, "farther_high")],
+        "bull",
+        entry_price=100.0,
+        stop_price=98.0,
+        minimum_reward_risk=1.10,
+    )
+
+    # Do not jump past the nearest opposing liquidity to manufacture a better RR.
+    assert selected is None
+
+
+def test_liquidity_target_rejects_missing_or_invalid_opposing_levels() -> None:
+    assert select_opposing_liquidity_target(
+        [(98.0, "below"), (float("nan"), "bad")],
+        "bull",
+        entry_price=100.0,
+        stop_price=98.0,
+    ) is None
+    assert select_opposing_liquidity_target(
+        [(101.0, "above")],
+        "bear",
+        entry_price=100.0,
+        stop_price=102.0,
+    ) is None
+
+
+def test_liquidity_target_uses_nearest_level_even_when_farther_level_has_better_rr() -> None:
+    selected = select_opposing_liquidity_target(
+        [(103.0, "nearest_high"), (110.0, "farther_high")],
+        "bull",
+        entry_price=100.0,
+        stop_price=98.0,
+    )
+
+    assert selected is not None
+    assert selected[0] == pytest.approx(103.0)
+    assert selected[1] == "nearest_high"
+    assert selected[2] == pytest.approx(1.5)

@@ -50,6 +50,73 @@ _ICT_LOCK = threading.RLock()
 
 # Production ICT close-entry instructions expire five minutes after confirmation.
 MAX_ICT_SIGNAL_AGE_SECONDS = 300.0
+MIN_LIQUIDITY_TARGET_REWARD_RISK = 1.10
+
+
+def select_opposing_liquidity_target(
+    liq_levels: Sequence[tuple[float, str]],
+    side: str,
+    entry_price: float,
+    stop_price: float,
+    minimum_reward_risk: float = MIN_LIQUIDITY_TARGET_REWARD_RISK,
+) -> tuple[float, str, float] | None:
+    """Select the nearest opposing liquidity level and enforce structural RR.
+
+    Longs target the nearest valid level strictly above entry; shorts target
+    the nearest valid level strictly below entry. We do not skip a nearer
+    opposing liquidity level to reach a more distant one: it is the first
+    meaningful draw on liquidity and therefore the natural target. If it
+    cannot offer the minimum reward/risk, the setup is rejected.
+    """
+    values = (entry_price, stop_price, minimum_reward_risk)
+    if any(not isfinite(value) for value in values):
+        return None
+    if minimum_reward_risk <= 0:
+        return None
+
+    if side in {"bull", "buy", "long"}:
+        if not stop_price < entry_price:
+            return None
+        risk = entry_price - stop_price
+        candidates = []
+        for item in liq_levels:
+            try:
+                price, tag = item
+                price = float(price)
+            except (TypeError, ValueError):
+                continue
+            if isfinite(price) and price > entry_price:
+                candidates.append((price, str(tag)))
+        target = min(candidates, key=lambda item: item[0]) if candidates else None
+        if target is None:
+            return None
+        reward = target[0] - entry_price
+    elif side in {"bear", "sell", "short"}:
+        if not entry_price < stop_price:
+            return None
+        risk = stop_price - entry_price
+        candidates = []
+        for item in liq_levels:
+            try:
+                price, tag = item
+                price = float(price)
+            except (TypeError, ValueError):
+                continue
+            if isfinite(price) and price < entry_price:
+                candidates.append((price, str(tag)))
+        target = max(candidates, key=lambda item: item[0]) if candidates else None
+        if target is None:
+            return None
+        reward = entry_price - target[0]
+    else:
+        return None
+
+    if not isfinite(risk) or risk <= 0 or not isfinite(reward) or reward <= 0:
+        return None
+    reward_risk = reward / risk
+    if not isfinite(reward_risk) or reward_risk < minimum_reward_risk:
+        return None
+    return target[0], target[1], reward_risk
 
 
 def run_ict_integration(
@@ -195,6 +262,8 @@ class ICTExecutionInstruction:
     zone_top: float
     zone_bot: float
     reason: str
+    target_source: str = ""
+    reward_risk: float = 0.0
     is_diagnostic: bool = field(default=False)
 
 
@@ -265,9 +334,10 @@ def generate_production_ict_signals(
     entry_mode_passes_count = 0
     expired_signal_count = 0
     future_signal_count = 0
+    liquidity_target_rejections_count = 0
+    liquidity_targets_selected_count = 0
 
-    htf_levels: list[tuple[float, str]] = []
-    with _ICT_LOCK:
+    htf_levels: list[tuple[float, str]] =     with _ICT_LOCK:
         for d in target_dates:
             if d not in adapter_result.dr5:
                 continue
@@ -378,13 +448,17 @@ def generate_production_ict_signals(
                 risk_pts = sig["risk_pts"]
                 entry_price = sig["entry"]
                 stop_price = sig["stop"]
-                try:
-                    rr = float(sig["rr"])
-                except (KeyError, TypeError, ValueError):
+                target_selection = select_opposing_liquidity_target(
+                    liq,
+                    side_str,
+                    entry_price,
+                    stop_price,
+                )
+                if target_selection is None:
+                    liquidity_target_rejections_count += 1
                     continue
-                if not isfinite(rr) or rr <= 0:
-                    continue
-                target_price = entry_price + risk_pts * rr * direction
+                target_price, target_source, reward_risk = target_selection
+                liquidity_targets_selected_count += 1
 
                 instructions.append(
                     ICTExecutionInstruction(
@@ -400,7 +474,9 @@ def generate_production_ict_signals(
                         score=sig["score"],
                         zone_top=zone_top,
                         zone_bot=zone_bot,
-                        reason=f"ict_{zone_type}_sweep_enriched",
+                        reason=f"ict_{zone_type}_liquidity_target_{target_source}",
+                        target_source=target_source,
+                        reward_risk=reward_risk,
                         is_diagnostic=False,
                     )
                 )
@@ -418,5 +494,7 @@ def generate_production_ict_signals(
         diagnostics["entry_mode_passes_count"] = entry_mode_passes_count
         diagnostics["expired_signal_count"] = expired_signal_count
         diagnostics["future_signal_count"] = future_signal_count
+        diagnostics["liquidity_target_rejections_count"] = liquidity_target_rejections_count
+        diagnostics["liquidity_targets_selected_count"] = liquidity_targets_selected_count
 
     return adapter_result, tuple(instructions)
