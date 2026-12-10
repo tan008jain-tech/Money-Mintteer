@@ -475,8 +475,9 @@ def test_ict_submission_persists_intent_and_broker_parent_child_ids(tmp_path, mo
     ]
     assert events[0]["client_order_id"] == broker.request.client_order_id
     assert events[1]["entry_order"]["order_id"] == "parent-order-id"
-    assert events[2]["protective_order"]["order_id"] == "protective-order-id"
-    assert {leg["order_role"] for leg in events[2]["child_orders"]} == {
+    assert events[3]["protective_order"]["order_id"] == "protective-order-id"
+    assert events[2]["client_order_id"].startswith("mm-ict-oco-")
+    assert {leg["order_role"] for leg in events[3]["child_orders"]} == {
         "take_profit",
         "stop_loss",
     }
@@ -1501,3 +1502,253 @@ def test_emergency_cleanup_order_is_owned_exit_and_closes_inventory(tmp_path):
     assert journal.owned_position_quantities() == {}
     assert journal.classify_exit("AAPL") == "emergency_cleanup"
     assert journal.closed_trade_outcomes()[0]["realized_gross_pnl_usd"] == -1.0
+
+
+def test_reconciliation_recovers_terminal_ioc_entry_without_bracket_legs(tmp_path):
+    import logging
+
+    from money_mintter.core.live_bot import LivePortfolioManager
+
+    journal = OrderLifecycleJournal(tmp_path / "recover-ioc.jsonl")
+    client_id = "mm-ict-recover-ioc"
+    journal.append(
+        "entry_intent",
+        client_order_id=client_id,
+        symbol="AAPL",
+        strategy="ict_v106",
+    )
+    recovered_entry = SimpleNamespace(
+        id="ioc-entry-id",
+        client_order_id=client_id,
+        symbol="AAPL",
+        side="buy",
+        type="limit",
+        order_class="simple",
+        status="canceled",
+        time_in_force="ioc",
+        qty="5",
+        filled_qty="0",
+        filled_avg_price=None,
+        submitted_at=None,
+        filled_at=None,
+        group_id=None,
+        group_role=None,
+        limit_price="100.01",
+        stop_price=None,
+        legs=None,
+    )
+
+    class Broker:
+        def get_order_by_client_id(self, requested_client_id):
+            assert requested_client_id == client_id
+            return recovered_entry
+
+        def get_order_by_id(self, order_id, filter=None):
+            assert str(order_id) == "ioc-entry-id"
+            return recovered_entry
+
+    manager = LivePortfolioManager(
+        Broker(),
+        logging.getLogger("recover_ioc_entry"),
+        order_journal=journal,
+    )
+
+    assert manager.reconcile_order_journal() is True
+    events = journal.read_events()
+    recovered = [
+        event for event in events
+        if event["event_type"] == "entry_order_finalized"
+    ]
+    assert len(recovered) == 1
+    assert recovered[0]["client_order_id"] == client_id
+    assert recovered[0]["entry_order"]["order_id"] == "ioc-entry-id"
+    assert recovered[0]["entry_order"]["time_in_force"] == "ioc"
+    assert not journal.has_unresolved_entry_intents()
+
+
+def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
+    import logging
+
+    from money_mintter.core.live_bot import LivePortfolioManager
+
+    journal = OrderLifecycleJournal(tmp_path / "recover-oco.jsonl")
+    entry_client_id = "mm-ict-recover-entry"
+    oco_client_id = "mm-ict-recover-oco"
+    entry_order = {
+        "order_id": "recovered-entry",
+        "client_order_id": entry_client_id,
+        "symbol": "AAPL",
+        "side": "buy",
+        "order_type": "limit",
+        "order_class": "simple",
+        "status": "filled",
+        "time_in_force": "ioc",
+        "qty": "1",
+        "filled_qty": "1",
+        "filled_avg_price": "100.00",
+        "order_role": "entry",
+    }
+    journal.append(
+        "entry_order_finalized",
+        client_order_id=entry_client_id,
+        symbol="AAPL",
+        entry_order=entry_order,
+        status="filled",
+        filled_qty="1",
+        filled_avg_price="100.00",
+        terminal=True,
+    )
+    journal.append(
+        "protective_order_intent",
+        client_order_id=oco_client_id,
+        symbol="AAPL",
+        entry_order_id="recovered-entry",
+        entry_order=entry_order,
+        requested_qty=1,
+    )
+    take_profit = SimpleNamespace(
+        id="recovered-tp",
+        client_order_id=None,
+        symbol="AAPL",
+        side="sell",
+        type="limit",
+        order_class="oco",
+        status="new",
+        time_in_force="day",
+        qty="1",
+        filled_qty="0",
+        filled_avg_price=None,
+        submitted_at=None,
+        filled_at=None,
+        group_id="recovered-oco",
+        group_role="take_profit",
+        limit_price="105.00",
+        stop_price=None,
+    )
+    stop_loss = SimpleNamespace(
+        id="recovered-sl",
+        client_order_id=None,
+        symbol="AAPL",
+        side="sell",
+        type="stop",
+        order_class="oco",
+        status="new",
+        time_in_force="day",
+        qty="1",
+        filled_qty="0",
+        filled_avg_price=None,
+        submitted_at=None,
+        filled_at=None,
+        group_id="recovered-oco",
+        group_role="stop_loss",
+        limit_price=None,
+        stop_price="98.00",
+    )
+    recovered_oco = SimpleNamespace(
+        id="recovered-oco",
+        client_order_id=oco_client_id,
+        symbol="AAPL",
+        side="sell",
+        type="limit",
+        order_class="oco",
+        status="new",
+        time_in_force="day",
+        qty="1",
+        filled_qty="0",
+        filled_avg_price=None,
+        submitted_at=None,
+        filled_at=None,
+        group_id="recovered-oco",
+        group_role=None,
+        limit_price="105.00",
+        stop_price=None,
+        legs=[take_profit, stop_loss],
+    )
+    flat_oco = SimpleNamespace(
+        id="recovered-oco",
+        client_order_id=oco_client_id,
+        symbol="AAPL",
+        side="sell",
+        type="limit",
+        order_class="oco",
+        status="new",
+        time_in_force="day",
+        qty="1",
+        filled_qty="0",
+        filled_avg_price=None,
+        submitted_at=None,
+        filled_at=None,
+        group_id="recovered-oco",
+        group_role=None,
+        limit_price="105.00",
+        stop_price=None,
+        legs=None,
+    )
+
+    class Broker:
+        def get_order_by_client_id(self, requested_client_id):
+            assert requested_client_id == oco_client_id
+            return flat_oco
+
+        def get_order_by_id(self, order_id, filter=None):
+            order_id = str(order_id)
+            if order_id == "recovered-oco" and filter is not None:
+                return recovered_oco
+            if order_id == "recovered-oco":
+                return flat_oco
+            if order_id == "recovered-entry":
+                return SimpleNamespace(
+                    **{
+                        **entry_order,
+                        "id": "recovered-entry",
+                        "type": "limit",
+                        "order_class": "simple",
+                        "legs": None,
+                    }
+                )
+            if order_id == "recovered-tp":
+                return take_profit
+            if order_id == "recovered-sl":
+                return stop_loss
+            raise AssertionError(f"Unexpected order lookup: {order_id}")
+
+        def get(self, path, params):
+            assert path == "/account/activities/FILL"
+            return [{
+                "id": "recovered-entry-fill",
+                "order_id": "recovered-entry",
+                "symbol": "AAPL",
+                "side": "buy",
+                "qty": "1",
+                "price": "100.00",
+                "transaction_time": "2026-12-01T14:00:00Z",
+            }]
+
+    manager = LivePortfolioManager(
+        Broker(),
+        logging.getLogger("recover_oco"),
+        order_journal=journal,
+    )
+
+    assert manager.reconcile_order_journal() is True
+    events = journal.read_events()
+    recovered_events = [
+        event for event in events
+        if event["event_type"] == "protective_order_submitted"
+    ]
+    assert len(recovered_events) == 1
+    assert recovered_events[0]["client_order_id"] == oco_client_id
+    assert {child["order_role"] for child in recovered_events[0]["child_orders"]} == {
+        "take_profit",
+        "stop_loss",
+    }
+    assert {
+        order_id: record["order_role"]
+        for order_id, record in journal.owned_order_records().items()
+    } == {
+        "recovered-entry": "entry",
+        "recovered-tp": "take_profit",
+        "recovered-sl": "stop_loss",
+    }
+    assert journal.owned_position_quantities() == {"AAPL": Decimal("1")}
+    assert not journal.has_unresolved_protection_intents()

@@ -1268,10 +1268,12 @@ class LivePortfolioManager:
                 if protection_id and callable(get_nested):
                     try:
                         nested_protection = get_nested(
-                            protection_id, GetOrderByIdRequest(nested=True)
+                            protection_id, filter=GetOrderByIdRequest(nested=True)
                         )
                     except TypeError:
-                        nested_protection = get_nested(protection_id)
+                        nested_protection = get_nested(
+                            protection_id, GetOrderByIdRequest(nested=True)
+                        )
                 protection_legs = _value_for_journal(nested_protection, "legs") or []
                 protection_class = _value_for_journal(nested_protection, "order_class")
                 protection_class_text = str(
@@ -2414,12 +2416,13 @@ class LivePortfolioManager:
                         OrderSide.SELL if alpaca_side is OrderSide.BUY else OrderSide.BUY
                     )
                     try:
+                        emergency_client_order_id = f"mm-ict-emergency-{uuid4().hex[:20]}"
                         emergency_request = MarketOrderRequest(
                             symbol=sym,
                             qty=filled_quantity,
                             side=close_side,
                             time_in_force=TimeInForce.DAY,
-                            client_order_id=f"mm-ict-emergency-{uuid4().hex[:20]}",
+                            client_order_id=emergency_client_order_id,
                         )
                         emergency_order = self.trading_client.submit_order(emergency_request)
                         self.logger.critical(
@@ -2430,13 +2433,15 @@ class LivePortfolioManager:
                         if self.order_journal is not None:
                             self.order_journal.append(
                                 "unprotected_position_emergency_flatten_submitted",
+                                client_order_id=emergency_client_order_id,
                                 symbol=sym,
                                 entry_order_id=entry_order_id,
                                 filled_qty=filled_quantity,
                                 reason=reason,
                                 emergency_close_order=snapshot_order(
                                     emergency_order,
-                                    role_hint="emergency_close",
+                                    role_hint="emergency_cleanup",
+                                    client_order_id=emergency_client_order_id,
                                 ),
                             )
                         return True
