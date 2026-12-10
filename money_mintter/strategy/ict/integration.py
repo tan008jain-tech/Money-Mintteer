@@ -249,6 +249,7 @@ def generate_production_ict_signals(
     expired_signal_count = 0
     future_signal_count = 0
 
+    htf_levels: list[tuple[float, str]] = []
     with _ICT_LOCK:
         for d in target_dates:
             if d not in adapter_result.dr5:

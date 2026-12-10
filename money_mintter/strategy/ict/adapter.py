@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta, date as dt_date
 from zoneinfo import ZoneInfo
 from typing import Any, Sequence
+from math import isfinite
 
 from money_mintter.strategy.candles import Candle
 from money_mintter.strategy.timeframes import MultiTimeframeSeries

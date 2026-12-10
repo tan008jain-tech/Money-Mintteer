@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, date as dt_date
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 import pytest
 
@@ -9,7 +10,10 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from money_mintter.strategy.candles import Candle
 from money_mintter.strategy.ict.acquisition import fetch_ict_market_data, ICTAcquisitionResult
 from money_mintter.strategy.ict.integration import run_ict_integration
-from money_mintter.strategy.ict.adapter import adapt_market_data
+from money_mintter.strategy.ict.adapter import (
+    adapt_market_data,
+    _previous_session_higher_timeframe_levels,
+)
 
 
 class MockBar:
@@ -291,3 +295,43 @@ def test_required_higher_timeframe_failure_fails_closed() -> None:
     assert result.higher_timeframes_success is False
     with pytest.raises(ValueError, match="higher-timeframe hierarchy acquisition failed"):
         adapt_market_data(result, end)
+
+
+
+def test_higher_timeframe_liquidity_uses_prior_sessions_only() -> None:
+    current_date = dt_date(2026, 10, 1)
+    adapter_result = SimpleNamespace(
+        daily=(
+            {"date": dt_date(2026, 9, 29), "high": 105.0, "low": 95.0},
+            {"date": dt_date(2026, 9, 30), "high": 106.0, "low": 94.0},
+            {"date": current_date, "high": 999.0, "low": 1.0},
+        ),
+        four_hour=(
+            {"date": dt_date(2026, 9, 29), "high": 110.0, "low": 90.0},
+            {"date": dt_date(2026, 9, 30), "high": 112.0, "low": 88.0},
+            {"date": dt_date(2026, 9, 30), "high": 109.0, "low": 89.0},
+            {"date": current_date, "high": 1200.0, "low": 0.5},
+        ),
+        one_hour=(
+            {"date": dt_date(2026, 9, 29), "high": 108.0, "low": 92.0},
+            {"date": dt_date(2026, 9, 30), "high": 111.0, "low": 87.0},
+            {"date": dt_date(2026, 9, 30), "high": 107.0, "low": 91.0},
+            {"date": current_date, "high": 1500.0, "low": 0.25},
+        ),
+    )
+
+    levels = _previous_session_higher_timeframe_levels(adapter_result, current_date)
+    prices = [price for price, _ in levels]
+
+    assert 106.0 in prices
+    assert 94.0 in prices
+    assert 112.0 in prices
+    assert 88.0 in prices
+    assert 111.0 in prices
+    assert 87.0 in prices
+    assert 999.0 not in prices
+    assert 1.0 not in prices
+    assert 1200.0 not in prices
+    assert 0.5 not in prices
+    assert 1500.0 not in prices
+    assert 0.25 not in prices
