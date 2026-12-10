@@ -1020,8 +1020,14 @@ def test_nearest_opposing_liquidity_target_for_long_and_short() -> None:
         stop_price=102.0,
     )
 
-    assert long_target == pytest.approx((103.0, "nearest_high", 1.5))
-    assert short_target == pytest.approx((97.0, "nearest_low", 1.5))
+    assert long_target is not None
+    assert long_target[0] == pytest.approx(103.0)
+    assert long_target[1] == "nearest_high"
+    assert long_target[2] == pytest.approx(1.5)
+    assert short_target is not None
+    assert short_target[0] == pytest.approx(97.0)
+    assert short_target[1] == "nearest_low"
+    assert short_target[2] == pytest.approx(1.5)
 
 
 def test_liquidity_target_rejects_nearest_level_with_insufficient_reward_risk() -> None:
