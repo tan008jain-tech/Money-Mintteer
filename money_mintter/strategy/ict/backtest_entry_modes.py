@@ -4,7 +4,7 @@ Same zones, different entry logic. Runs on multi-day data.
 
 MODES:
   1. ZONE_LIMIT    — Limit order at zone edge. No close confirmation.
-  2. CLOSE_ENTRY   — Enter at 1m close price (current production).
+  2. CLOSE_ENTRY   — Enter at 1m close price after the completed 5m setup (current production).
   3. ZONE_CONFIRM  — Zone price + 1m close confirmation (hybrid).
   4. FVG_1M        — Zone confirmed → 1m FVG forms → enter on FVG retest.
   5. RSI_ZONE      — Zone confirmed + RSI oversold/overbought filter.

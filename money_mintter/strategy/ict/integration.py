@@ -261,6 +261,9 @@ def generate_production_ict_signals(
             if d not in adapter_result.dr5:
                 continue
             ds5, de5 = adapter_result.dr5[d]
+            # Setup detection and displacement are based on completed 5m bars.
+            # The 1m close below remains the post-setup entry/timing reference;
+            # it does not replace the completed 5m setup-confirmation boundary.
             liq = get_liquidity_levels(adapter_result.b5, adapter_result.dr5, d, adapter_result.all_dates)
             htf_levels = _previous_session_higher_timeframe_levels(adapter_result, d)
             if htf_levels:

@@ -62,14 +62,14 @@ The eight-symbol Layer 4 selection cap is **not** the portfolio position limit. 
 
 ### ICT V106 integration
 
-The production scanner acquires 1-minute and 5-minute market bars for selected symbols through Alpaca. The ICT adapter validates and orders candle data, enforces the input contract, and converts candles into the format expected by the ICT integration. The production signal path is implemented under:
+The production scanner acquires SIP 1-minute, 5-minute, 1-hour, 4-hour and Daily bars for selected symbols through Alpaca. The ICT adapter validates and orders all five native streams, rejects failed required higher-timeframe acquisition, and removes candles whose full interval has not closed at the evaluation timestamp. It derives 15-minute candles only from three aligned completed 5-minute candles. The ICT integration adds Daily/4H/1H liquidity references from prior sessions only; current-session higher-timeframe bars are excluded to prevent lookahead when several signal timestamps are evaluated in one session. Completed 5-minute sweep/displacement data confirms the setup, while 1-minute post-confirmation price action supplies entry timing and the close-entry reference. The production signal path is implemented under:
 
 - `money_mintter/strategy/ict/v106_dynamic_rr_zone_entry.py`
 - `money_mintter/strategy/ict/adapter.py`
 - `money_mintter/strategy/ict/acquisition.py`
 - `money_mintter/strategy/ict/integration.py`
 
-The production scanner requests approximately 30 calendar days of 1-minute and 5-minute data for ICT evaluation. Data availability and history limits depend on the Alpaca account and selected feed.
+The production scanner requests approximately 30 calendar days of 1-minute, 5-minute, 1-hour, 4-hour and Daily data for ICT evaluation. The required 1H/4H/Daily hierarchy must be complete; a failed or empty required stream rejects that symbol's ICT analysis. Data availability and history limits depend on the Alpaca account and selected feed.
 
 The ICT strategy is the signal-generation component. The surrounding Money Mintter code handles data acquisition, adaptation, signal lifecycle/deduplication, portfolio constraints, broker interaction and operational safety. Do not treat the older `run_paper_demo.py` or legacy research strategy files as the production ICT session.
 

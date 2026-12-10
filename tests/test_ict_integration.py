@@ -628,3 +628,173 @@ def test_production_historical_override_rejection() -> None:
     as_of = datetime(2026, 6, 2, 15, 0, tzinfo=tz_utc)
     with pytest.raises(ValueError, match="Historical multi-date evaluation .* restricted to testing-only"):
         generate_production_ict_signals(acq, as_of, evaluation_dates=[dt_date(2026, 6, 2)], _allow_historical_evaluation=False)
+
+
+
+def test_production_passes_prior_session_higher_timeframe_levels_into_v106(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.get_liquidity_levels",
+        lambda *args, **kwargs: [],
+    )
+
+    def capture_entries(b5, b1, ds5, de5, d, liq_levels, *args, **kwargs):
+        captured["b5"] = tuple(b5)
+        captured["b1"] = tuple(b1)
+        captured["liquidity"] = tuple(liq_levels)
+        return []
+
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.gen_sweep_entries_enriched",
+        capture_entries,
+    )
+
+    def candle(
+        timestamp: datetime,
+        high: float,
+        low: float,
+        *,
+        close: float | None = None,
+        volume: float = 1000.0,
+    ) -> Candle:
+        return Candle(
+            symbol="AAPL",
+            timestamp=timestamp,
+            open=(high + low) / 2.0,
+            high=high,
+            low=low,
+            close=(high + low) / 2.0 if close is None else close,
+            volume=volume,
+        )
+
+    b1_start = datetime(2026, 6, 2, 13, 30, tzinfo=timezone.utc)
+    b1 = tuple(
+        candle(b1_start + timedelta(minutes=i), 101.0, 99.0, volume=1000.0)
+        for i in range(12)
+    )
+    b5 = (
+        candle(datetime(2026, 6, 2, 13, 30, tzinfo=timezone.utc), 102.0, 98.0, volume=5000.0),
+        candle(datetime(2026, 6, 2, 13, 35, tzinfo=timezone.utc), 103.0, 97.0, volume=5000.0),
+    )
+    daily = (
+        candle(datetime(2026, 6, 1, 13, 30, tzinfo=timezone.utc), 105.0, 95.0),
+    )
+    four_hour = (
+        candle(datetime(2026, 6, 1, 7, 0, tzinfo=timezone.utc), 105.0, 95.0),
+        candle(datetime(2026, 6, 1, 8, 0, tzinfo=timezone.utc), 110.0, 90.0),
+        candle(datetime(2026, 6, 1, 9, 0, tzinfo=timezone.utc), 106.0, 94.0),
+        # A completed current-session bar is still excluded from the prior-day
+        # liquidity map, even though its close is not in the future.
+        candle(datetime(2026, 6, 2, 8, 0, tzinfo=timezone.utc), 999.0, 1.0),
+    )
+    one_hour = (
+        candle(datetime(2026, 6, 1, 10, 0, tzinfo=timezone.utc), 108.0, 92.0),
+        candle(datetime(2026, 6, 1, 11, 0, tzinfo=timezone.utc), 112.0, 88.0),
+        candle(datetime(2026, 6, 1, 12, 0, tzinfo=timezone.utc), 109.0, 91.0),
+        candle(datetime(2026, 6, 2, 12, 0, tzinfo=timezone.utc), 888.0, 2.0),
+    )
+
+    acquisition = _create_verified_acquisition_result(
+        symbol="AAPL",
+        b1_candles=b1,
+        b5_candles=b5,
+        feed="sip",
+        b1_success=True,
+        b5_success=True,
+        daily_candles=daily,
+        four_hour_candles=four_hour,
+        one_hour_candles=one_hour,
+        higher_timeframes_requested=True,
+        higher_timeframes_success=True,
+    )
+
+    as_of = datetime(2026, 6, 2, 13, 42, tzinfo=timezone.utc)
+    adapter_result, instructions = generate_production_ict_signals(
+        acquisition,
+        as_of,
+        evaluation_dates=[dt_date(2026, 6, 2)],
+        _allow_historical_evaluation=True,
+    )
+
+    liquidity = set(captured["liquidity"])
+    assert (105.0, "daily_high") in liquidity
+    assert (95.0, "daily_low") in liquidity
+    assert (110.0, "4h_swing_high") in liquidity
+    assert (90.0, "4h_swing_low") in liquidity
+    assert (112.0, "1h_swing_high") in liquidity
+    assert (88.0, "1h_swing_low") in liquidity
+    assert not any(price in {999.0, 1.0, 888.0, 2.0} for price, _ in liquidity)
+    assert adapter_result.higher_timeframes_available is True
+    assert instructions == ()
+
+
+def test_production_uses_completed_five_minute_setup_data_and_later_one_minute_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, tuple[dict, ...]] = {}
+
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.get_liquidity_levels",
+        lambda *args, **kwargs: [],
+    )
+
+    def capture_entries(b5, b1, ds5, de5, d, liq_levels, *args, **kwargs):
+        captured["b5"] = tuple(b5)
+        captured["b1"] = tuple(b1)
+        return []
+
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.gen_sweep_entries_enriched",
+        capture_entries,
+    )
+
+    start = datetime(2026, 6, 2, 13, 30, tzinfo=timezone.utc)
+    b1 = tuple(
+        Candle(
+            "AAPL", start + timedelta(minutes=i),
+            100.0, 101.0, 99.0, 100.5, 1000.0,
+        )
+        for i in range(12)
+    )
+    b5 = tuple(
+        Candle(
+            "AAPL", start + timedelta(minutes=i * 5),
+            100.0, 102.0, 98.0, 101.0, 5000.0,
+        )
+        for i in range(3)
+    )
+    acquisition = _create_verified_acquisition_result(
+        symbol="AAPL",
+        b1_candles=b1,
+        b5_candles=b5,
+        feed="sip",
+        b1_success=True,
+        b5_success=True,
+    )
+
+    as_of = datetime(2026, 6, 2, 13, 42, tzinfo=timezone.utc)
+    generate_production_ict_signals(
+        acquisition,
+        as_of,
+        evaluation_dates=[dt_date(2026, 6, 2)],
+        _allow_historical_evaluation=True,
+    )
+
+    completed_5m = captured["b5"]
+    one_minute = captured["b1"]
+    assert len(completed_5m) == 2
+    latest_5m_close = datetime.fromtimestamp(
+        completed_5m[-1]["time_ns"] / 1_000_000_000,
+        tz=timezone.utc,
+    ) + timedelta(minutes=5)
+    latest_1m_close = datetime.fromtimestamp(
+        one_minute[-1]["time_ns"] / 1_000_000_000,
+        tz=timezone.utc,
+    ) + timedelta(minutes=1)
+    assert latest_5m_close == datetime(2026, 6, 2, 13, 40, tzinfo=timezone.utc)
+    assert latest_5m_close <= as_of
+    assert latest_1m_close == as_of
+    assert latest_1m_close >= latest_5m_close
