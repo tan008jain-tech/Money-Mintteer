@@ -996,6 +996,7 @@ def test_scanner_resumes_ict_acquisition_at_or_after_first_five_minute_close(
         return SimpleNamespace(
             b1_success=True,
             b5_success=True,
+            higher_timeframes_success=True,
             error_message=None,
         )
 
