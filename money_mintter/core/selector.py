@@ -111,18 +111,22 @@ def _relative_strength_score(
         return None
 
     end_ny = end_time.astimezone(_NEW_YORK)
-    # Compare the same fixed 15-minute window for every candidate. The
-    # production scanner is already restricted to regular US-equity hours;
-    # keeping this helper session-date based also makes replay fixtures and
-    # alternate valid market sessions deterministic.
-    start_time = end_time - timedelta(minutes=_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES - 1)
+    session_open = datetime.combine(end_ny.date(), _REGULAR_OPEN, tzinfo=_NEW_YORK)
+    elapsed_minutes = int((end_ny - session_open).total_seconds() // 60)
+    lookback_minutes = min(_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES, elapsed_minutes)
+    if lookback_minutes <= 0 or end_ny.time() >= _REGULAR_CLOSE:
+        return None
+
+    # During the opening minutes, grow the comparison window from 09:30 ET.
+    # This prevents pre-market returns from entering a regular-session score.
+    start_time = end_time - timedelta(minutes=lookback_minutes)
     start_ny = start_time.astimezone(_NEW_YORK)
-    if start_ny.date() != end_ny.date():
+    if start_ny.date() != end_ny.date() or start_ny < session_open:
         return None
 
     expected_times = (
         start_time + timedelta(minutes=offset)
-        for offset in range(_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES)
+        for offset in range(lookback_minutes + 1)
     )
     for timestamp in expected_times:
         if timestamp not in stock_by_time or timestamp not in benchmark_by_time:
@@ -142,7 +146,7 @@ def _relative_strength_score(
     if atr is None or not isfinite(atr) or atr <= 0:
         return None
 
-    volatility_scale = (atr / stock_end) * sqrt(_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES)
+    volatility_scale = (atr / stock_end) * sqrt(lookback_minutes)
     if not isfinite(volatility_scale) or volatility_scale <= 0:
         return None
 

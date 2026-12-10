@@ -296,3 +296,81 @@ def test_unmapped_sector_is_marked_and_uses_neutral_sector_score() -> None:
     assert selected[0].sector_etf is None
     assert selected[0].has_sector_benchmark is False
     assert selected[0].s_rs_sector == pytest.approx(0.5)
+
+
+
+def test_relative_strength_window_starts_at_regular_session_open() -> None:
+    start_pre = datetime(2026, 10, 1, 13, 0, tzinfo=timezone.utc)  # 09:00 ET
+    premarket = _series("AAPL", [100.0 + i * 0.01 for i in range(15)], start_pre)
+    spy_premarket = _series("SPY", [100.0] * 15, start_pre)
+
+    from money_mintter.core.selector import _relative_strength_score
+
+    # The latest bar is 09:34 ET. Only 4 minutes of the regular session
+    # exist, so the comparison must start at 09:30, not include 09:20-09:29.
+    stock_regular = _series(
+        "AAPL",
+        [100.0] * 15 + [100.0 + 0.1 * (i - 14) for i in range(15, 20)],
+        datetime(2026, 10, 1, 13, 15, tzinfo=timezone.utc),
+    )
+    spy_regular = _series(
+        "SPY",
+        [100.0] * 20,
+        datetime(2026, 10, 1, 13, 15, tzinfo=timezone.utc),
+    )
+    score = _relative_strength_score(stock_regular, spy_regular)
+    assert score is not None
+    assert 0.0 <= score <= 1.0
+
+    # A pre-market-only series cannot produce a regular-session comparison.
+    assert _relative_strength_score(premarket, spy_premarket) is None
+
+
+def test_new_layer4_ranking_outperforms_legacy_extension_only_admission() -> None:
+    start = datetime(2026, 10, 1, 13, 30, tzinfo=timezone.utc)
+
+    def make_series(symbol: str, final_bar: Candle) -> list[Candle]:
+        bars = [
+            Candle(
+                symbol,
+                start + timedelta(minutes=index),
+                100.0,
+                100.2,
+                99.8,
+                100.0,
+                1000.0,
+            )
+            for index in range(59)
+        ]
+        bars.append(final_bar)
+        return bars
+
+    extended = make_series(
+        "AAPL",
+        Candle("AAPL", start + timedelta(minutes=59), 100.0, 106.0, 100.0, 105.0, 4000.0),
+    )
+    near_vwap = make_series(
+        "MSFT",
+        Candle("MSFT", start + timedelta(minutes=59), 100.0, 100.28, 99.72, 100.1, 4000.0),
+    )
+
+    ranked = select_layer4_candidates(
+        ["AAPL", "MSFT"],
+        {"AAPL": extended, "MSFT": near_vwap},
+    )
+    by_symbol = {item.symbol: item for item in ranked}
+
+    # The former selector excluded MSFT because it did not meet its rigid
+    # q1 >= 1.5 or q3 >= 2.5 movement-admission rules.
+    legacy_admitted = [
+        symbol
+        for symbol, item in by_symbol.items()
+        if (item.q1 is not None and item.q1 >= 1.5)
+        or (item.q3 is not None and item.q3 >= 2.5)
+    ]
+    assert legacy_admitted == ["AAPL"]
+
+    # New ranking admits both names and prefers the stock nearer session VWAP
+    # rather than automatically rewarding the already-extended move.
+    assert [item.symbol for item in ranked] == ["MSFT", "AAPL"]
+    assert by_symbol["MSFT"].s_location > by_symbol["AAPL"].s_location

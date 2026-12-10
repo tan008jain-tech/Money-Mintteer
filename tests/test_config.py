@@ -224,7 +224,7 @@ def test_market_scanner_with_fake_strategy_signal(monkeypatch: pytest.MonkeyPatc
 
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda sym, now: (True, "Open"))
     scanner = MarketScanner(["AAPL"], FakeStockClient(), logging.getLogger("test"))
-    now_utc = datetime(2026, 10, 18, 10, 10, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 10, 19, 14, 10, 0, tzinfo=timezone.utc)
     analyzed, _ = scanner.scan_universe(now_utc, set(), FakeStrategyWithSignal())
 
     assert len(analyzed) == 1
@@ -485,7 +485,7 @@ def test_run_cycle_counts_and_single_scan(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.setattr(bot.scanner, "scan_universe", tracked_scan)
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda sym, now: (True, "Open"))
 
-    now_utc = datetime(2026, 10, 18, 10, 10, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 10, 19, 14, 10, 0, tzinfo=timezone.utc)
     metrics = bot.run_cycle(now_utc)
 
     assert scan_calls == 1
@@ -924,13 +924,13 @@ def test_still_forming_bar_missing_previous_skipped_stale(monkeypatch: pytest.Mo
 
     class FakeStockClient:
         def get_stock_bars(self, req):
-            now_utc = getattr(req, 'end', datetime(2026, 10, 18, 10, 11, 0, tzinfo=timezone.utc))
+            now_utc = getattr(req, 'end', datetime(2026, 10, 19, 14, 11, 0, tzinfo=timezone.utc))
             minute = 10
-            bar_time = datetime(2026, 10, 18, 10, 10, 0, tzinfo=timezone.utc)
+            bar_time = datetime(2026, 10, 19, 14, 10, 0, tzinfo=timezone.utc)
             end_historical = bar_time - timedelta(minutes=10)
             bars = [FakeBar((end_historical - timedelta(minutes=i)).replace(tzinfo=timezone.utc), 100, 101, 99, 100, 1000) for i in range(59, -1, -1)]
-            # NO bar at bar_time - 5 minutes (10:05)
-            # Add completed bar at bar_time (10:10)
+            # NO bar at bar_time - 5 minutes (14:05)
+            # Add completed bar at bar_time (14:10)
             bars.append(FakeBar(bar_time.replace(tzinfo=timezone.utc), 100, 150, 50, 100, 1000))
             symbols = (
                 req.symbol_or_symbols
@@ -948,7 +948,7 @@ def test_still_forming_bar_missing_previous_skipped_stale(monkeypatch: pytest.Mo
         "money_mintter.core.live_bot.select_layer4_candidates",
         lambda pool, bars, max_candidates=8, **kwargs: [type("Candidate", (), {"symbol": "AAPL"})()],
     )
-    now_utc = datetime(2026, 10, 18, 10, 11, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 10, 19, 14, 11, 0, tzinfo=timezone.utc)
 
     with caplog.at_level(logging.WARNING):
         analyzed, dashboard = scanner.scan_universe(now_utc, set(), LiquiditySweepReversalStrategy(StrategyConfig()))
@@ -973,10 +973,10 @@ def test_fresh_bar_with_previous_bar_succeeds(monkeypatch: pytest.MonkeyPatch) -
 
     class FakeStockClient:
         def get_stock_bars(self, req):
-            now_utc = getattr(req, 'end', datetime(2026, 10, 18, 10, 11, 0, tzinfo=timezone.utc))
+            now_utc = getattr(req, 'end', datetime(2026, 10, 19, 14, 11, 0, tzinfo=timezone.utc))
             if now_utc.tzinfo is None:
                 now_utc = now_utc.replace(tzinfo=timezone.utc)
-            bar_time = datetime(2026, 10, 18, 10, 10, 0, tzinfo=timezone.utc)
+            bar_time = datetime(2026, 10, 19, 14, 10, 0, tzinfo=timezone.utc)
             # Supply a continuous, aligned one-minute history through the
             # latest completed bar so the benchmark-relative selector can
             # calculate its 15-minute comparison window.
@@ -984,8 +984,8 @@ def test_fresh_bar_with_previous_bar_succeeds(monkeypatch: pytest.MonkeyPatch) -
                 FakeBar((bar_time - timedelta(minutes=i)).replace(tzinfo=timezone.utc), 100, 101, 99, 100, 1000)
                 for i in range(60, 0, -1)
             ]
-            # Includes the previous five-minute boundary at 10:05.
-            # Completed bar at bar_time (10:10)
+            # Includes the previous five-minute boundary at 14:05.
+            # Completed bar at bar_time (14:10)
             bars.append(FakeBar(bar_time.replace(tzinfo=timezone.utc), 100, 150, 50, 100, 1000))
             symbols = (
                 req.symbol_or_symbols
@@ -1015,7 +1015,7 @@ def test_fresh_bar_with_previous_bar_succeeds(monkeypatch: pytest.MonkeyPatch) -
 
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda sym, now: (True, "Open"))
     scanner = MarketScanner(["AAPL"], FakeStockClient(), logging.getLogger("test"))
-    now_utc = datetime(2026, 10, 18, 10, 11, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 10, 19, 14, 11, 0, tzinfo=timezone.utc)
 
     analyzed, dashboard = scanner.scan_universe(now_utc, set(), FakeStrategyWithSignal())
     assert len(analyzed) == 1
@@ -1511,7 +1511,7 @@ def test_consecutive_submission_failures(monkeypatch: pytest.MonkeyPatch) -> Non
             self.data = data
     class FakeStockClient:
         def get_stock_bars(self, req):
-            end_dt = getattr(req, 'end', datetime(2026, 10, 18, 10, 10, 0, tzinfo=timezone.utc))
+            end_dt = getattr(req, 'end', datetime(2026, 10, 19, 14, 10, 0, tzinfo=timezone.utc))
             if end_dt.tzinfo is None:
                 end_dt = end_dt.replace(tzinfo=timezone.utc)
             expected_last_1m_bar_start = (
@@ -1537,7 +1537,7 @@ def test_consecutive_submission_failures(monkeypatch: pytest.MonkeyPatch) -> Non
     bot.stock_client = FakeStockClient()
     bot.scanner = MarketScanner(bot.global_universe, bot.stock_client, bot.logger)
 
-    now_utc = datetime(2026, 10, 18, 10, 10, 0, tzinfo=timezone.utc)
+    now_utc = datetime(2026, 10, 19, 14, 10, 0, tzinfo=timezone.utc)
 
     for _ in range(4):
         res = bot.run_once(now_utc)
