@@ -1870,7 +1870,7 @@ class LivePortfolioManager:
             )
             if execution_quote is None:
                 continue
-            executable_price, _, quote_ask = execution_quote
+            executable_price, quote_bid, quote_ask = execution_quote
 
             # Recalculate geometry and R/R from the side-aware executable quote,
             # using the same two-decimal prices that will be sent to the broker.
@@ -2036,7 +2036,7 @@ class LivePortfolioManager:
                 # after the broker confirms the terminal filled quantity. This is
                 # intentional: Alpaca bracket child orders do not activate until
                 # the entire parent entry is filled.
-                limit_rounding = ROUND_DOWN if side_val is Side.BUY else ROUND_UP
+                limit_rounding = ROUND_UP if side_val is Side.BUY else ROUND_DOWN
                 entry_limit_price = float(
                     Decimal(str(curr_price)).quantize(
                         Decimal("0.01"),
@@ -2351,6 +2351,12 @@ class LivePortfolioManager:
                                     filter=GetOrderByIdRequest(nested=True),
                                 )
                                 protection_order = nested_protection
+                                protection_class = getattr(protection_order, "order_class", None)
+                                protection_class_value = (
+                                    protection_class.value
+                                    if hasattr(protection_class, "value")
+                                    else str(protection_class) if protection_class is not None else ""
+                                ).lower()
                                 protection_legs = getattr(protection_order, "legs", None) or []
 
                             protection_verified = (

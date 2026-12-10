@@ -1285,8 +1285,8 @@ def test_ict_oco_rejection_triggers_emergency_flatten_for_filled_quantity() -> N
         client,
         logging.getLogger("ict_oco_rejection"),
         stock_client=FakeQuoteClient({"AAPL": 100.0}),
-        on_unprotected=unprotected_reasons.append,
     )
+    pm.on_unprotected = unprotected_reasons.append
     inst = ICTExecutionInstruction(
         symbol="AAPL",
         side=Side.BUY,
