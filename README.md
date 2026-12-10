@@ -71,7 +71,7 @@ The production scanner acquires SIP 1-minute, 5-minute, 1-hour, 4-hour and Daily
 
 The production scanner requests approximately 30 calendar days of 1-minute, 5-minute, 1-hour, 4-hour and Daily data for ICT evaluation. The required 1H/4H/Daily hierarchy must be complete; a failed or empty required stream rejects that symbol's ICT analysis. Data availability and history limits depend on the Alpaca account and selected feed.
 
-The ICT strategy is the signal-generation component. The surrounding Money Mintter code handles data acquisition, adaptation, signal lifecycle/deduplication, portfolio constraints, broker interaction and operational safety. Do not treat the older `run_paper_demo.py` or legacy research strategy files as the production ICT session.
+The ICT strategy is the signal-generation component. The surrounding Money Mintter code handles data acquisition, adaptation, signal lifecycle/deduplication, portfolio constraints, broker interaction and operational safety. Production ICT price distances are derived from each symbol's completed 1-minute and 5-minute ATRs, including FVG gap/width, inversion clearance, structural stop padding, minimum risk distance and liquidity-level deduplication. The ratios are provisional research starting points; they must be evaluated with out-of-sample historical data and are not claimed to be optimal. Omitting the profile retains the existing research defaults for controlled baseline comparisons. Do not treat the older `run_paper_demo.py` or legacy research strategy files as the production ICT session.
 
 ### Market-data policy
 

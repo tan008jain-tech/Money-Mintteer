@@ -8,6 +8,7 @@ from zoneinfo import ZoneInfo
 from money_mintter.domain import Side
 from money_mintter.strategy.candles import Candle
 from money_mintter.strategy.ict.adapter import ICTAcquisitionResult, _create_verified_acquisition_result
+from money_mintter.strategy.ict.thresholds import derive_equity_ict_thresholds
 from money_mintter.strategy.ict.integration import (
     run_ict_integration,
     DiagnosticICTSignal,
@@ -798,3 +799,140 @@ def test_production_uses_completed_five_minute_setup_data_and_later_one_minute_t
     assert latest_5m_close <= as_of
     assert latest_1m_close == as_of
     assert latest_1m_close >= latest_5m_close
+
+
+
+def _threshold_bars(
+    symbol: str,
+    start: datetime,
+    count: int,
+    step: timedelta,
+    amplitude: float,
+) -> tuple[Candle, ...]:
+    bars = []
+    previous_close = 100.0
+    for index in range(count):
+        close = 100.0 + (amplitude if index % 2 else -amplitude)
+        high = max(previous_close, close) + amplitude
+        low = min(previous_close, close) - amplitude
+        bars.append(
+            Candle(
+                symbol,
+                start + step * index,
+                previous_close,
+                high,
+                low,
+                close,
+                1000.0,
+            )
+        )
+        previous_close = close
+    return tuple(bars)
+
+
+def test_equity_threshold_profile_scales_with_instrument_volatility() -> None:
+    start = datetime(2026, 10, 1, 13, 30, tzinfo=timezone.utc)
+    low_vol_1m = _threshold_bars("LOW", start, 20, timedelta(minutes=1), 0.02)
+    low_vol_5m = _threshold_bars("LOW", start, 20, timedelta(minutes=5), 0.05)
+    high_vol_1m = _threshold_bars("HIGH", start, 20, timedelta(minutes=1), 0.50)
+    high_vol_5m = _threshold_bars("HIGH", start, 20, timedelta(minutes=5), 1.50)
+
+    low_profile = derive_equity_ict_thresholds(low_vol_1m, low_vol_5m)
+    high_profile = derive_equity_ict_thresholds(high_vol_1m, high_vol_5m)
+
+    assert low_profile is not None
+    assert high_profile is not None
+    assert high_profile.atr_1m > low_profile.atr_1m
+    assert high_profile.atr_5m > low_profile.atr_5m
+    assert high_profile.structural_stop_buffer > low_profile.structural_stop_buffer
+    assert high_profile.maximum_fvg_width > low_profile.maximum_fvg_width
+    assert high_profile.level_dedup_distance > low_profile.level_dedup_distance
+    assert high_profile.minimum_structural_risk > low_profile.minimum_structural_risk
+
+
+def test_equity_threshold_profile_requires_sufficient_completed_history() -> None:
+    start = datetime(2026, 10, 1, 13, 30, tzinfo=timezone.utc)
+    short_1m = _threshold_bars("AAPL", start, 14, timedelta(minutes=1), 0.2)
+    short_5m = _threshold_bars("AAPL", start, 14, timedelta(minutes=5), 0.5)
+
+    assert derive_equity_ict_thresholds(short_1m, short_5m) is None
+
+
+def test_production_derives_and_passes_equity_threshold_profile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def capture_liquidity(*args, **kwargs):
+        captured["liquidity_kwargs"] = kwargs
+        return []
+
+    def capture_entries(*args, **kwargs):
+        captured["entry_thresholds"] = kwargs.get("thresholds")
+        return [{
+            "ns": int(datetime(2026, 6, 2, 15, 0, tzinfo=timezone.utc).timestamp() * 1e9),
+            "zt": "disp_fvg",
+            "side": "bull",
+        }]
+
+    def capture_entry_mode(*args, **kwargs):
+        captured["mode_thresholds"] = kwargs.get("thresholds")
+        return None
+
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.get_liquidity_levels",
+        capture_liquidity,
+    )
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.gen_sweep_entries_enriched",
+        capture_entries,
+    )
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.apply_entry_mode",
+        capture_entry_mode,
+    )
+
+    start = datetime(2026, 6, 2, 13, 30, tzinfo=timezone.utc)
+    b1 = _threshold_bars("AAPL", start, 120, timedelta(minutes=1), 0.20)
+    b5 = _threshold_bars("AAPL", start, 24, timedelta(minutes=5), 0.60)
+    acquisition = _create_verified_acquisition_result(
+        symbol="AAPL",
+        b1_candles=b1,
+        b5_candles=b5,
+        feed="sip",
+        b1_success=True,
+        b5_success=True,
+    )
+    as_of = datetime(2026, 6, 2, 15, 31, tzinfo=timezone.utc)
+
+    diagnostics: dict = {}
+    generate_production_ict_signals(
+        acquisition,
+        as_of,
+        evaluation_dates=[dt_date(2026, 6, 2)],
+        _allow_historical_evaluation=True,
+        diagnostics=diagnostics,
+    )
+
+    expected = derive_equity_ict_thresholds(
+        tuple(
+            {
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+            }
+            for bar in b1
+        ),
+        tuple(
+            {
+                "high": bar.high,
+                "low": bar.low,
+                "close": bar.close,
+            }
+            for bar in b5
+        ),
+    )
+    assert captured["entry_thresholds"] == expected
+    assert captured["mode_thresholds"] == expected
+    assert captured["liquidity_kwargs"]["dedup_distance"] == expected.level_dedup_distance
+    assert diagnostics["equity_threshold_profile"] == expected.as_dict()

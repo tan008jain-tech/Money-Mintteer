@@ -97,7 +97,7 @@ def calc_rsi(bars, end_idx, period=14):
 # HELPER: Find 1m FVG near zone after touch
 # ═══════════════════════════════════════════════════════════════
 def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
-                max_retest_wait=15):
+                max_retest_wait=15, min_gap=0.25, entry_buffer=0.25):
     """
     After zone touch at touch_idx, scan next 1m bars for an FVG in the
     signal direction.  Return (fvg_entry_price, entry_bar_idx) or (None, None).
@@ -110,7 +110,7 @@ def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
             continue
         if direction == "bull":
             gap = b1[k]["low"] - b1[k - 2]["high"]
-            if gap >= 0.25:
+            if gap >= min_gap:
                 fvg_top = b1[k]["low"]
                 fvg_bot = b1[k - 2]["high"]
                 # FVG should be near the zone (within 8pts)
@@ -119,18 +119,18 @@ def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
                 # Wait for retest: price dips back to FVG top
                 for j in range(k + 1, min(k + max_retest_wait, len(b1))):
                     if b1[j]["low"] <= fvg_top:
-                        return fvg_top + 0.25, j  # enter just above FVG
+                        return fvg_top + entry_buffer, j  # enter just above FVG
                 return None, None  # FVG found but no retest
         else:
             gap = b1[k - 2]["low"] - b1[k]["high"]
-            if gap >= 0.25:
+            if gap >= min_gap:
                 fvg_top = b1[k - 2]["low"]
                 fvg_bot = b1[k]["high"]
                 if fvg_top < zone_bot - 8.0:
                     continue
                 for j in range(k + 1, min(k + max_retest_wait, len(b1))):
                     if b1[j]["high"] >= fvg_bot:
-                        return fvg_bot - 0.25, j
+                        return fvg_bot - entry_buffer, j
                 return None, None
     return None, None
 
@@ -139,7 +139,7 @@ def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
 # ENRICHED gen_sweep_entries — returns both zone & close prices
 # ═══════════════════════════════════════════════════════════════
 def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
-                               stop_b5=None, kz=None):
+                               stop_b5=None, kz=None, thresholds=None):
     """
     Same zone detection as v106, but returns enriched entries:
       ep_zone, ep_close, c1_close/high/low/open, c1_b1_idx, close_confirmed
@@ -149,6 +149,13 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
         stop_b5 = b5
     if kz is None:
         kz = KZ
+    minimum_ifvg_gap = 0.5 if thresholds is None else thresholds.minimum_fvg_gap_1m
+    maximum_fvg_width = IFVG_MAX_WIDTH if thresholds is None else thresholds.maximum_fvg_width
+    inversion_clearance = IFVG_INV_CLEAR if thresholds is None else thresholds.inversion_clearance
+    stop_buffer = 1.0 if thresholds is None else thresholds.structural_stop_buffer
+    minimum_structural_risk = 1.0 if thresholds is None else thresholds.minimum_structural_risk
+    minimum_disp_fvg_gap = 0.0 if thresholds is None else thresholds.minimum_fvg_gap_5m
+    entry_offset = 1.0 if thresholds is None else thresholds.entry_offset
     entries = []
     used = set()
     session_shs = []
@@ -241,7 +248,7 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                         gap = n["low"] - p["high"]  # bullish FVG (contrary)
                         if gap < min_gap: continue
                         ft, fb = n["low"], p["high"]
-                    if (ft - fb) > IFVG_MAX_WIDTH: continue
+                    if (ft - fb) > maximum_fvg_width: continue
                     # Check not already violated within remaining leg bars
                     bad = False
                     for kk in range(k+3, len(bars)):
@@ -260,7 +267,15 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                 tf_bars = _build_nm(leg_1m, tf)
                 if len(tf_bars) < 3:
                     continue
-                fvgs = _find_fvgs(tf_bars, sw_dir)
+                fvgs = _find_fvgs(
+                    tf_bars,
+                    sw_dir,
+                    min_gap=(
+                        minimum_ifvg_gap
+                        if thresholds is None
+                        else thresholds.minimum_fvg_gap_for_minutes(tf)
+                    ),
+                )
                 # Singular: must be exactly 1 FVG in the leg on this TF
                 if len(fvgs) == 1:
                     best_fvg = fvgs[0]
@@ -273,7 +288,15 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                     tf_bars = _build_nm(leg_1m, tf)
                     if len(tf_bars) < 3:
                         continue
-                    fvgs = _find_fvgs(tf_bars, sw_dir)
+                    fvgs = _find_fvgs(
+                    tf_bars,
+                    sw_dir,
+                    min_gap=(
+                        minimum_ifvg_gap
+                        if thresholds is None
+                        else thresholds.minimum_fvg_gap_for_minutes(tf)
+                    ),
+                )
                     if fvgs:
                         # Use extreme edge (all must be inverted)
                         if sw_dir == "bull":
@@ -305,12 +328,12 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                     inverted = False
                     if sw_dir == "bull":
                         if (c1["close"] > c1["open"] and
-                            c1["close"] > inv_level + IFVG_INV_CLEAR and
+                            c1["close"] > inv_level + inversion_clearance and
                             body / rng >= IFVG_INV_BODY):
                             inverted = True
                     else:
                         if (c1["close"] < c1["open"] and
-                            c1["close"] < inv_level - IFVG_INV_CLEAR and
+                            c1["close"] < inv_level - inversion_clearance and
                             body / rng >= IFVG_INV_BODY):
                             inverted = True
                     if not inverted:
@@ -319,13 +342,13 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                     leg_range = range(sw_bar, min(disp_idx + 1, len(b5)))
                     if sw_dir == "bull":
                         leg_ext = min(b5[m]["low"] for m in leg_range) if leg_range else c1["low"]
-                        sp = min(sw_lvl, leg_ext) - 1.0
+                        sp = min(sw_lvl, leg_ext) - stop_buffer
                     else:
                         leg_ext = max(b5[m]["high"] for m in leg_range) if leg_range else c1["high"]
-                        sp = max(sw_lvl, leg_ext) + 1.0
+                        sp = max(sw_lvl, leg_ext) + stop_buffer
                     ep = c1["close"]
                     risk = abs(ep + (SLIP if sw_dir == "bull" else -SLIP) - sp)
-                    if risk < 1.0 or risk * PV * CONTRACTS > MAX_RISK:
+                    if risk < minimum_structural_risk or risk * PV * CONTRACTS > MAX_RISK:
                         break
                     # Displacement high/low for structural target capping
                     disp_high = b5[disp_idx]["high"]
@@ -356,14 +379,14 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
             p, c, n = b5[k-1], b5[k], b5[k+1]
             if sw_dir == "bull":
                 gap = n["low"] - p["high"]
-                if gap > 0:
+                if gap >= minimum_disp_fvg_gap:
                     ft, fb = n["low"], p["high"]
                     mit = any(b5[j]["close"] < fb for j in range(k+2, len(b5)))
                     if not mit:
                         zones.append({"top": ft, "bot": fb, "ce": (ft+fb)/2, "type": "disp_fvg"})
             else:
                 gap = p["low"] - n["high"]
-                if gap > 0:
+                if gap >= minimum_disp_fvg_gap:
                     ft, fb = p["low"], n["high"]
                     mit = any(b5[j]["close"] > ft for j in range(k+2, len(b5)))
                     if not mit:
@@ -396,11 +419,11 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                           for m in range(max(disp_idx+1, sw_bar), stop_end)
                           if m < len(stop_b5))
                           if stop_end > max(disp_idx+1, sw_bar) else c1["low"])
-                    sp = min(sw_lvl, pl, c1["low"]) - 1.0
-                    sp_struct = min(sw_lvl, pl) - 1.0
+                    sp = min(sw_lvl, pl, c1["low"]) - stop_buffer
+                    sp_struct = min(sw_lvl, pl) - stop_buffer
                     rej = c1["low"] < z["ce"] and min(c1["open"], c1["close"]) >= z["bot"]
                     first_touch = {
-                        "ep_zone": z["top"] + 1.0, "ep_close": c1["close"],
+                        "ep_zone": z["top"] + entry_offset, "ep_close": c1["close"],
                         "sp": sp, "sp_struct": sp_struct,
                         "ns": c1["time_ns"] + NS_MIN, "rej": rej,
                         "hour": c1["hour"], "bar_idx": j5, "sw_bar": sw_bar,
@@ -421,11 +444,11 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                           for m in range(max(disp_idx+1, sw_bar), stop_end)
                           if m < len(stop_b5))
                           if stop_end > max(disp_idx+1, sw_bar) else c1["high"])
-                    sp = max(sw_lvl, ph, c1["high"]) + 1.0
-                    sp_struct = max(sw_lvl, ph) + 1.0
+                    sp = max(sw_lvl, ph, c1["high"]) + stop_buffer
+                    sp_struct = max(sw_lvl, ph) + stop_buffer
                     rej = c1["high"] > z["ce"] and max(c1["open"], c1["close"]) <= z["top"]
                     first_touch = {
-                        "ep_zone": z["bot"] - 1.0, "ep_close": c1["close"],
+                        "ep_zone": z["bot"] - entry_offset, "ep_close": c1["close"],
                         "sp": sp, "sp_struct": sp_struct,
                         "ns": c1["time_ns"] + NS_MIN, "rej": rej,
                         "hour": c1["hour"], "bar_idx": j5, "sw_bar": sw_bar,
@@ -453,7 +476,8 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
 # ═══════════════════════════════════════════════════════════════
 def apply_entry_mode(raw, mode, b1, b5, ds5, liq_levels, dr15=None, b15=None, d=None,
                      slip: float | None = None, max_risk: float | None = None,
-                     pv: float | None = None, contracts: int | None = None):
+                     pv: float | None = None, contracts: int | None = None,
+                     thresholds=None):
     """
     Given a raw enriched entry, return a trade signal dict for the given mode,
     or None if the mode filters it out.
@@ -543,6 +567,8 @@ def apply_entry_mode(raw, mode, b1, b5, ds5, liq_levels, dr15=None, b15=None, d=
         fvg_ep, fvg_bar_idx = find_1m_fvg(
             b1, raw["c1_b1_idx"], side,
             raw["zone_top"], raw["zone_bot"],
+            min_gap=0.25 if thresholds is None else thresholds.minimum_fvg_gap_1m,
+            entry_buffer=0.25 if thresholds is None else thresholds.entry_offset,
         )
         if fvg_ep is None:
             return None

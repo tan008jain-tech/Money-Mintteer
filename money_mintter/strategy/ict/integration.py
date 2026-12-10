@@ -18,6 +18,7 @@ from money_mintter.strategy.ict.adapter import (
 )
 from money_mintter.strategy.ict.v106_dynamic_rr_zone_entry import generate_all, get_liquidity_levels, _G, INST
 from money_mintter.strategy.ict.backtest_entry_modes import gen_sweep_entries_enriched, apply_entry_mode, MODE_CLOSE_ENTRY
+from money_mintter.strategy.ict.thresholds import derive_equity_ict_thresholds
 import money_mintter.strategy.ict.backtest_entry_modes as bem
 
 
@@ -248,6 +249,16 @@ def generate_production_ict_signals(
             raise ValueError(f"Current session date {curr_date} cannot be resolved or validated in adapter data. Failing closed.")
         target_dates = [curr_date]
 
+    threshold_profile = derive_equity_ict_thresholds(
+        adapter_result.b1,
+        adapter_result.b5,
+    )
+    if threshold_profile is None and not _allow_historical_evaluation:
+        raise ValueError(
+            "Production ICT requires at least 15 valid completed 1m and 5m bars "
+            "to derive equity-normalised thresholds."
+        )
+
     instructions: list[ICTExecutionInstruction] = []
     symbol = acquisition_result.symbol
     raw_entries_count = 0
@@ -264,7 +275,20 @@ def generate_production_ict_signals(
             # Setup detection and displacement are based on completed 5m bars.
             # The 1m close below remains the post-setup entry/timing reference;
             # it does not replace the completed 5m setup-confirmation boundary.
-            liq = get_liquidity_levels(adapter_result.b5, adapter_result.dr5, d, adapter_result.all_dates)
+            liq = get_liquidity_levels(
+                adapter_result.b5,
+                adapter_result.dr5,
+                d,
+                adapter_result.all_dates,
+                dedup_distance=(
+                    2.0 if threshold_profile is None
+                    else threshold_profile.level_dedup_distance
+                ),
+                minimum_htf_fvg_gap=(
+                    2.0 if threshold_profile is None
+                    else threshold_profile.minimum_htf_fvg_gap
+                ),
+            )
             htf_levels = _previous_session_higher_timeframe_levels(adapter_result, d)
             if htf_levels:
                 liq = sorted([*liq, *htf_levels], key=lambda level: level[0])
@@ -277,6 +301,7 @@ def generate_production_ict_signals(
                 de5,
                 d,
                 liq,
+                thresholds=threshold_profile,
             )
             raw_entries_count += len(raw_entries)
 
@@ -303,6 +328,7 @@ def generate_production_ict_signals(
                     d,
                     slip=0.0,
                     max_risk=float("inf"),
+                    thresholds=threshold_profile,
                 )
                 if sig is None:
                     continue
@@ -378,6 +404,9 @@ def generate_production_ict_signals(
                 )
 
     if diagnostics is not None:
+        diagnostics["equity_threshold_profile"] = (
+            None if threshold_profile is None else threshold_profile.as_dict()
+        )
         diagnostics["higher_timeframes_available"] = adapter_result.higher_timeframes_available
         diagnostics["higher_timeframe_daily_bars"] = len(adapter_result.daily)
         diagnostics["higher_timeframe_4h_bars"] = len(adapter_result.four_hour)

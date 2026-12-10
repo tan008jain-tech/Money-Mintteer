@@ -45,7 +45,15 @@ KZ = [((7, 30), (14, 30))]
 # ═══════════════════════════════════════════════════════════════
 # LIQUIDITY LEVELS
 # ═══════════════════════════════════════════════════════════════
-def get_liquidity_levels(b5, dr5, d, all_dates):
+def get_liquidity_levels(
+    b5,
+    dr5,
+    d,
+    all_dates,
+    *,
+    dedup_distance: float = 2.0,
+    minimum_htf_fvg_gap: float = 2.0,
+):
     levels = []
     sorted_dates = sorted(all_dates)
     d_idx = None
@@ -132,17 +140,17 @@ def get_liquidity_levels(b5, dr5, d, all_dates):
                         b_next = b5[i+2]
                         bull_gap = b_next["low"] - b_prev["high"]
                         bear_gap = b_prev["low"] - b_next["high"]
-                        if bull_gap > 2.0:  # significant bullish gap
+                        if bull_gap > minimum_htf_fvg_gap:  # significant bullish gap
                             levels.append((b_next["low"], "htf_fvg_top"))
                             levels.append((b_prev["high"], "htf_fvg_bot"))
-                        if bear_gap > 2.0:  # significant bearish gap
+                        if bear_gap > minimum_htf_fvg_gap:  # significant bearish gap
                             levels.append((b_prev["low"], "htf_fvg_top"))
                             levels.append((b_next["high"], "htf_fvg_bot"))
 
     levels.sort(key=lambda x: x[0])
     deduped = []
     for lvl, tag in levels:
-        if not deduped or abs(lvl - deduped[-1][0]) > 2.0:
+        if not deduped or abs(lvl - deduped[-1][0]) > dedup_distance:
             deduped.append((lvl, tag))
     return deduped
 
