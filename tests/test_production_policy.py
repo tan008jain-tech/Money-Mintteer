@@ -33,52 +33,60 @@ def _acquisition(feed: str):
     )
 
 
-def test_live_bot_rejects_non_iex_realtime_feed_before_client_creation(
+def test_live_bot_rejects_iex_realtime_feed_before_client_creation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setenv("ALPACA_REALTIME_FEED", "sip")
+    monkeypatch.setenv("ALPACA_HISTORICAL_FEED", "sip")
+    monkeypatch.setenv("ALPACA_REALTIME_FEED", "iex")
+    monkeypatch.setenv("ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK", "false")
     monkeypatch.setattr(LiveMarketBot, "setup_logging", lambda self: logging.getLogger("feed_policy_test"))
 
-    with pytest.raises(ValueError, match="requires IEX"):
+    with pytest.raises(ValueError, match="SIP-only production data policy"):
         LiveMarketBot()
 
 
-def test_production_ict_rejects_trusted_sip_acquisition_before_adapter(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def test_production_ict_accepts_trusted_sip_acquisition(monkeypatch: pytest.MonkeyPatch) -> None:
     adapter_called = False
 
     def adapter_spy(*args, **kwargs):
         nonlocal adapter_called
         adapter_called = True
-        raise AssertionError("generic adapter must not be called for SIP production data")
+        return SimpleNamespace(dr5={})
 
     monkeypatch.setattr(
         "money_mintter.strategy.ict.integration.adapt_market_data",
         adapter_spy,
     )
 
-    with pytest.raises(ValueError, match="Production ICT requires IEX"):
+    with pytest.raises(ValueError, match="Current session date"):
         generate_production_ict_signals(
             _acquisition("sip"),
             datetime(2026, 11, 18, 15, 10, tzinfo=timezone.utc),
         )
 
-    assert adapter_called is False
+    assert adapter_called is True
 
 
-def test_production_ict_keeps_generic_iex_adapter_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    adapter = SimpleNamespace(dr5={},)
+def test_production_ict_rejects_iex_before_adapter(monkeypatch: pytest.MonkeyPatch) -> None:
+    adapter_called = False
+
+    def adapter_spy(*args, **kwargs):
+        nonlocal adapter_called
+        adapter_called = True
+        raise AssertionError("production must reject IEX before adapting data")
+
     monkeypatch.setattr(
         "money_mintter.strategy.ict.integration.adapt_market_data",
-        lambda *args, **kwargs: adapter,
+        adapter_spy,
     )
 
-    with pytest.raises(ValueError, match="Current session date"):
+    with pytest.raises(ValueError, match="requires SIP acquisition data"):
         generate_production_ict_signals(
             _acquisition("iex"),
             datetime(2026, 11, 18, 15, 10, tzinfo=timezone.utc),
         )
+
+    assert adapter_called is False
 
 
 def test_generic_adapter_contract_is_not_globally_restricted() -> None:

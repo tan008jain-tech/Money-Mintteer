@@ -51,7 +51,7 @@ def _setup_env(monkeypatch, tmp_path):
     monkeypatch.setenv("MAX_UNIVERSE_CACHE_AGE_HOURS", "24")
     monkeypatch.setenv("MAX_DAILY_POOL_SIZE", "50")
     monkeypatch.setenv("ALPACA_HISTORICAL_FEED", "sip")
-    monkeypatch.setenv("ALPACA_REALTIME_FEED", "iex")
+    monkeypatch.setenv("ALPACA_REALTIME_FEED", "sip")
     monkeypatch.setenv("ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK", "false")
     monkeypatch.delenv("ALPACA_DATA_FEED", raising=False)
 
@@ -161,13 +161,15 @@ def test_feed_split_defaults_and_layer2_pool_target(monkeypatch):
         "ALPACA_HISTORICAL_FEED",
         "ALPACA_REALTIME_FEED",
         "ALPACA_DATA_FEED",
+        "ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK",
         "MAX_DAILY_POOL_SIZE",
         "MIN_UNIVERSE_HEALTH",
     ):
         monkeypatch.delenv(key, raising=False)
     settings = Settings()
     assert settings.alpaca_historical_feed == "sip"
-    assert settings.alpaca_realtime_feed == "iex"
+    assert settings.alpaca_realtime_feed == "sip"
+    assert settings.alpaca_data_feed == "sip"
     assert settings.max_daily_pool_size == 50
     assert settings.min_universe_health == 50
     assert settings.max_universe_cache_age_hours == 24.0
@@ -412,7 +414,7 @@ def test_startup_uses_same_discovery_and_layer2_cache_path(monkeypatch, tmp_path
     assert discovery_calls == [True]
     assert bot.global_universe == symbols
     assert bot.scanner.global_universe == symbols
-    assert bot.scanner.data_feed == DataFeed.IEX
+    assert bot.scanner.data_feed == DataFeed.SIP
     assert bot._universe_last_fetched is not None
     assert abs((bot._universe_last_fetched - (now - timedelta(hours=2))).total_seconds()) < 5
 

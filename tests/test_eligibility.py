@@ -154,7 +154,7 @@ def test_cache_first_startup_and_timestamp_preservation(monkeypatch, tmp_path):
     monkeypatch.setenv("MONEY_MINTTER_TEMP_DIR", cache_dir)
     monkeypatch.setenv("MIN_UNIVERSE_HEALTH", "1")
     monkeypatch.setenv("ALPACA_HISTORICAL_FEED", "sip")
-    monkeypatch.setenv("ALPACA_REALTIME_FEED", "iex")
+    monkeypatch.setenv("ALPACA_REALTIME_FEED", "sip")
     monkeypatch.setenv("ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK", "false")
 
     fresh_time = datetime.now(timezone.utc) - timedelta(hours=2)
