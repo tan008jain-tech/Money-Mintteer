@@ -2784,6 +2784,7 @@ class LivePortfolioManager:
                         )
                         protection_order = None
                         protection_error = None
+                        protection_verification_reason = ""
                         protection_intent_persisted = self.order_journal is None
                         try:
                             if self.order_journal is not None:
