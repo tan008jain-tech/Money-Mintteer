@@ -1819,6 +1819,24 @@ class LivePortfolioManager:
                 self.logger.info(f"Skipping {sym}: diagnostic-only ICT instruction")
                 continue
 
+            try:
+                signal_score = float(getattr(inst, "score"))
+            except (AttributeError, TypeError, ValueError):
+                signal_score = float("nan")
+            if not isfinite(signal_score) or not 1.0 <= signal_score <= 8.0:
+                self.logger.info(
+                    f"Skipping {sym}: invalid ICT signal score={signal_score!r} "
+                    "[REJECTED_INVALID_ICT_SIGNAL_SCORE]"
+                )
+                continue
+            if signal_score < settings.min_ict_signal_score:
+                self.logger.info(
+                    f"Skipping {sym}: ICT signal score={signal_score:.2f} "
+                    f"below configured minimum={settings.min_ict_signal_score} "
+                    "[REJECTED_LOW_ICT_SIGNAL_SCORE]"
+                )
+                continue
+
             side_str = "bull" if inst.side is Side.BUY else "bear"
             if dedup_tracker is not None and (
                 dedup_tracker.is_executed(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
@@ -1872,7 +1890,7 @@ class LivePortfolioManager:
                 continue
 
             # Alpaca requires a short bracket's protective buy stop to be at
-            # least $0.01 above the current market price. Use the fresh IEX ask
+            # least $0.01 above the current market price. Use the fresh SIP ask
             # as a conservative quote-side reference. Do not move the ICT stop:
             # reject this candidate before journaling or submitting an order.
             if side_val is Side.SELL:
@@ -1881,7 +1899,7 @@ class LivePortfolioManager:
                     self.logger.info(
                         f"Skipping {sym}: short protective stop=${sl_price:.2f} must be "
                         f"at least ${minimum_short_stop:.2f} (one cent above fresh "
-                        f"IEX ask=${quote_ask:.2f}) [REJECTED_SHORT_STOP_PRICE_DISTANCE]"
+                        f"SIP ask=${quote_ask:.2f}) [REJECTED_SHORT_STOP_PRICE_DISTANCE]"
                     )
                     continue
 

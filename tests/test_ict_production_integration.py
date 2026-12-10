@@ -66,7 +66,7 @@ def test_ict_instruction_capacity_block_recoverability(monkeypatch: pytest.Monke
         timestamp=datetime.now(timezone.utc),
         timestamp_ns=1000000,
         zone_type="disp_fvg",
-        score=1.0,
+        score=4.0,
         zone_top=101.0,
         zone_bot=99.0,
         reason="ict_test",
@@ -149,7 +149,7 @@ def test_ict_ambiguous_submission_accepted() -> None:
     inst = ICTExecutionInstruction(
         symbol="AAPL", side=Side.BUY, entry_price=100.0, stop_price=98.0, target_price=105.0,
         risk_pts=2.0, timestamp=datetime.now(timezone.utc), timestamp_ns=1000, zone_type="disp_fvg",
-        score=1.0, zone_top=101.0, zone_bot=99.0, reason="test"
+        score=4.0, zone_top=101.0, zone_bot=99.0, reason="test"
     )
 
     sent = pm.submit_ict_instructions([inst], set(), 100000.0, settings, dedup_tracker=tracker)
@@ -170,7 +170,7 @@ def test_ict_ambiguous_submission_explicit_rejection() -> None:
     inst = ICTExecutionInstruction(
         symbol="AAPL", side=Side.BUY, entry_price=100.0, stop_price=98.0, target_price=105.0,
         risk_pts=2.0, timestamp=datetime.now(timezone.utc), timestamp_ns=1000, zone_type="disp_fvg",
-        score=1.0, zone_top=101.0, zone_bot=99.0, reason="test"
+        score=4.0, zone_top=101.0, zone_bot=99.0, reason="test"
     )
 
     sent = pm.submit_ict_instructions([inst], set(), 100000.0, settings, dedup_tracker=tracker)
@@ -191,7 +191,7 @@ def test_ict_ambiguous_submission_timeout_retains_pending() -> None:
     inst = ICTExecutionInstruction(
         symbol="AAPL", side=Side.BUY, entry_price=100.0, stop_price=98.0, target_price=105.0,
         risk_pts=2.0, timestamp=datetime.now(timezone.utc), timestamp_ns=1000, zone_type="disp_fvg",
-        score=1.0, zone_top=101.0, zone_bot=99.0, reason="test"
+        score=4.0, zone_top=101.0, zone_bot=99.0, reason="test"
     )
 
     # Cycle 1: Timeout occurs -> retains pending and blocks further orders
@@ -247,7 +247,7 @@ def test_ict_ambiguous_submission_generic_exception_retains_pending() -> None:
     inst = ICTExecutionInstruction(
         symbol="AAPL", side=Side.BUY, entry_price=100.0, stop_price=98.0, target_price=105.0,
         risk_pts=2.0, timestamp=datetime.now(timezone.utc), timestamp_ns=1000, zone_type="disp_fvg",
-        score=1.0, zone_top=101.0, zone_bot=99.0, reason="test"
+        score=4.0, zone_top=101.0, zone_bot=99.0, reason="test"
     )
 
     # Cycle 1: Generic unexpected exception occurs -> retains pending and blocks further submissions
@@ -277,7 +277,7 @@ def test_ict_ambiguous_submission_http_408_retains_pending() -> None:
     inst = ICTExecutionInstruction(
         symbol="AAPL", side=Side.BUY, entry_price=100.0, stop_price=98.0, target_price=105.0,
         risk_pts=2.0, timestamp=datetime.now(timezone.utc), timestamp_ns=1000, zone_type="disp_fvg",
-        score=1.0, zone_top=101.0, zone_bot=99.0, reason="test"
+        score=4.0, zone_top=101.0, zone_bot=99.0, reason="test"
     )
 
     sent1 = pm.submit_ict_instructions([inst], set(), 100000.0, settings, dedup_tracker=tracker)
@@ -459,7 +459,7 @@ def _execution_instruction(
         timestamp=datetime.now(timezone.utc),
         timestamp_ns=timestamp_ns,
         zone_type="disp_fvg",
-        score=1.0,
+        score=4.0,
         zone_top=zone_top,
         zone_bot=zone_bot,
         reason="phase2c_test",
@@ -1027,3 +1027,77 @@ def test_scanner_resumes_ict_acquisition_at_or_after_first_five_minute_close(
     assert scanner.ict_acquisition_successes == 1
     assert scanner.ict_evaluation_successes == 1
     assert scanner.ict_errors == 0
+
+
+
+def test_ict_signal_score_floor_rejects_weak_setup_before_quote_request() -> None:
+    now = datetime.now(timezone.utc)
+
+    class CountingQuoteClient(FakeQuoteClient):
+        def __init__(self):
+            super().__init__({"AAPL": 100.0}, age_seconds=999.0)
+            self.calls = 0
+
+        def get_stock_latest_quote(self, request):
+            self.calls += 1
+            return super().get_stock_latest_quote(request)
+
+    quote_client = CountingQuoteClient()
+    manager = LivePortfolioManager(
+        SimpleNamespace(),
+        logging.getLogger("ict_score_floor_test"),
+        stock_client=quote_client,
+    )
+    settings = Settings()
+
+    weak = ICTExecutionInstruction(
+        symbol="AAPL",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_price=98.0,
+        target_price=104.0,
+        risk_pts=2.0,
+        timestamp=now - timedelta(seconds=10),
+        timestamp_ns=1,
+        zone_type="disp_fvg",
+        score=3.0,
+        zone_top=101.0,
+        zone_bot=99.0,
+        reason="weak test signal",
+    )
+    sent_weak = manager.submit_ict_instructions(
+        [weak],
+        set(),
+        100_000.0,
+        settings,
+        execution_time_utc=now,
+    )
+    assert sent_weak == 0
+    assert quote_client.calls == 0
+
+    strong = ICTExecutionInstruction(
+        symbol="MSFT",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_price=98.0,
+        target_price=104.0,
+        risk_pts=2.0,
+        timestamp=now - timedelta(seconds=10),
+        timestamp_ns=2,
+        zone_type="disp_fvg",
+        score=4.0,
+        zone_top=101.0,
+        zone_bot=99.0,
+        reason="strong test signal",
+    )
+    sent_strong = manager.submit_ict_instructions(
+        [strong],
+        set(),
+        100_000.0,
+        settings,
+        execution_time_utc=now,
+    )
+    # Score 4 passes the score gate and proceeds to quote validation. The
+    # deliberately stale quote then fails closed, so no order is submitted.
+    assert sent_strong == 0
+    assert quote_client.calls == 1

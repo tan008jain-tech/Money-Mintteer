@@ -103,6 +103,7 @@ The production execution path validates the broker/account state and the executa
 - Invalid, missing, stale, crossed or out-of-tolerance quotes fail closed.
 - The executable entry, stop and target must have valid directional bracket geometry and at least 1.10 reward/risk before sizing.
 - Commission/cost estimates are included in the pre-trade checks.
+- The production ICT path enforces `MIN_ICT_SIGNAL_SCORE` (default 4 on V106's 1–8 confluence scale) before requesting an execution quote. Score 4 is the first higher-confluence tier in the existing V106 research model; this is a provisional floor and still requires equity-specific walk-forward calibration.
 - The kill switch monitors daily loss and repeated errors.
 - Order lifecycle events, broker fills and available fee activities are reconciled through the order journal.
 

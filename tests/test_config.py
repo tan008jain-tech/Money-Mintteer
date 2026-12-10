@@ -20,6 +20,7 @@ def test_settings_keep_existing_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
         "BASE_CURRENCY",
         "MAX_DEEP_CANDIDATES",
         "MIN_CANDIDATE_SCORE",
+        "MIN_ICT_SIGNAL_SCORE",
         "RISK_PER_TRADE_PCT",
         "MAX_POSITION_PCT",
         "MAX_PORTFOLIO_RISK_PCT",
@@ -38,6 +39,7 @@ def test_settings_keep_existing_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
     assert settings.max_position_pct == 0.20
     assert settings.max_portfolio_risk_pct == 0.02
     assert settings.max_open_positions == 5
+    assert settings.min_ict_signal_score == 4
     assert settings.quote_max_age_seconds == 10.0
     assert settings.quote_max_future_skew_seconds == 2.0
     assert settings.max_execution_price_deviation_pct == 0.01
@@ -1715,3 +1717,14 @@ def test_trading_client_uses_selected_paper_or_live_mode(monkeypatch):
     assert calls[0]["url_override"] == "https://paper-api.alpaca.markets"
     assert calls[1]["paper"] is False
     assert calls[1]["url_override"] == "https://api.alpaca.markets"
+
+
+
+def test_ict_signal_score_floor_is_configurable_and_validated(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MIN_ICT_SIGNAL_SCORE", "5")
+    assert Settings().min_ict_signal_score == 5
+
+    for invalid in ("0", "9", "4.5"):
+        monkeypatch.setenv("MIN_ICT_SIGNAL_SCORE", invalid)
+        with pytest.raises(ValueError, match="MIN_ICT_SIGNAL_SCORE"):
+            Settings()

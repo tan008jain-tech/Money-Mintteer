@@ -77,6 +77,11 @@ class Settings:
     min_candidate_score: float = field(
         default_factory=lambda: _env_float("MIN_CANDIDATE_SCORE", 0.60)
     )
+    # V106's discrete 1..8 confluence score; provisional floor follows its first
+    # stronger confluence tier and remains subject to equity walk-forward calibration.
+    min_ict_signal_score: int = field(
+        default_factory=lambda: _env_int("MIN_ICT_SIGNAL_SCORE", 4)
+    )
     risk_per_trade_pct: float = field(
         default_factory=lambda: _env_percent("RISK_PER_TRADE_PCT", 0.005)
     )
@@ -257,6 +262,8 @@ class Settings:
             raise ValueError("max deep candidates must be positive")
         if not 0 <= self.min_candidate_score <= 1:
             raise ValueError("minimum candidate score must be in [0, 1]")
+        if not 1 <= self.min_ict_signal_score <= 8:
+            raise ValueError("MIN_ICT_SIGNAL_SCORE must be an integer in [1, 8]")
         if not 0 < self.risk_per_trade_pct <= self.max_portfolio_risk_pct:
             raise ValueError("per-trade risk must be positive and <= portfolio risk")
         if not 0 < self.max_position_pct <= 1:
