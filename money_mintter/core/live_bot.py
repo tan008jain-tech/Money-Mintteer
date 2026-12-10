@@ -3929,6 +3929,31 @@ class LiveMarketBot:
                     fee_label = (
                         f"${fee_amount:+.2f}" if fee_amount is not None else "not yet reported"
                     )
+                    closed_outcomes = [
+                        outcome
+                        for outcome in journal.closed_trade_outcomes()
+                        if isinstance(outcome.get("closed_at"), datetime)
+                        and session_start <= outcome["closed_at"] <= report_end
+                    ]
+                    estimated_closed_cost = sum(
+                        float(outcome.get("estimated_round_trip_cost_usd") or 0.0)
+                        for outcome in closed_outcomes
+                        if outcome.get("estimated_cost_available")
+                    )
+                    all_closed_costs_available = bool(closed_outcomes) and all(
+                        outcome.get("estimated_cost_available")
+                        for outcome in closed_outcomes
+                    )
+                    if not closed_outcomes:
+                        estimated_closed_net_label = "n/a (no fully closed MM trades)"
+                    elif all_closed_costs_available:
+                        estimated_closed_net = sum(
+                            float(outcome["estimated_net_pnl_usd"])
+                            for outcome in closed_outcomes
+                        )
+                        estimated_closed_net_label = f"${estimated_closed_net:+.2f}"
+                    else:
+                        estimated_closed_net_label = "incomplete (cost model missing)"
                     self.logger.info(
                         f"[Trade P&L] window={session_start.isoformat()}..{report_end.isoformat()} "
                         f"realized_gross=${metrics['realized_gross_pnl_usd']:+.2f} "
@@ -3939,6 +3964,9 @@ class LiveMarketBot:
                         f"closing_fills={metrics['closing_fill_count']} "
                         f"session_fills={metrics['fill_count_in_session']} "
                         f"coverage={metrics['pnl_coverage_status']} "
+                        f"closed_mm_trades={len(closed_outcomes)} "
+                        f"estimated_closed_trade_cost=${estimated_closed_cost:.2f} "
+                        f"estimated_closed_trade_net={estimated_closed_net_label} "
                         f"account_fee_activity_net={fee_label} "
                         f"fee_activity_count={metrics['fee_activity_count']} "
                         f"fee_activity_as_of={report_end.isoformat()} "
