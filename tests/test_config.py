@@ -188,7 +188,12 @@ def test_market_scanner_with_fake_strategy_signal(monkeypatch: pytest.MonkeyPatc
             bars.append(
                 FakeBar(expected_last_1m_bar_start, 100, 150, 50, 100, 1000)
             )
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     class FakeStrategyWithSignal:
         def analyze(self, snapshot):
@@ -269,7 +274,12 @@ def test_market_scanner_with_no_signal(monkeypatch: pytest.MonkeyPatch) -> None:
             bars.append(
                 FakeBar(expected_last_1m_bar_start, 100, 150, 50, 100, 1000)
             )
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     class FakeStrategyNoSignal:
         def analyze(self, snapshot):
@@ -337,7 +347,12 @@ def test_scan_universe_rejects_stale_bars(monkeypatch: pytest.MonkeyPatch, caplo
             stale_bar_time = expected_last_bar_start - timedelta(minutes=15)
             bars = [FakeBar(stale_bar_time - timedelta(minutes=i), 100, 101, 99, 100, 1000) for i in range(50, 0, -1)]
             bars.append(FakeBar(stale_bar_time, 100, 150, 50, 100, 1000))
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     class FakeStrategy:
         def analyze(self, snapshot):
@@ -427,7 +442,12 @@ def test_run_cycle_counts_and_single_scan(monkeypatch: pytest.MonkeyPatch) -> No
             bars.append(
                 FakeBar(expected_last_1m_bar_start, 100, 150, 50, 100, 1000)
             )
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     class FakeStrategy:
         def analyze(self, snapshot):
@@ -539,7 +559,12 @@ def test_symbol_with_open_order_does_not_produce_order(monkeypatch: pytest.Monke
             bars.append(
                 FakeBar(expected_last_1m_bar_start, 100, 150, 50, 100, 1000)
             )
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     class FakeStrategy:
         def analyze(self, snapshot):
@@ -639,7 +664,12 @@ def test_equity_position_blocks_signal(monkeypatch: pytest.MonkeyPatch) -> None:
             bars.append(
                 FakeBar(expected_last_1m_bar_start, 150, 155, 149, 150, 1000)
             )
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     class FakeStrategy:
         def analyze(self, snapshot):
@@ -902,7 +932,12 @@ def test_still_forming_bar_missing_previous_skipped_stale(monkeypatch: pytest.Mo
             # NO bar at bar_time - 5 minutes (10:05)
             # Add completed bar at bar_time (10:10)
             bars.append(FakeBar(bar_time.replace(tzinfo=timezone.utc), 100, 150, 50, 100, 1000))
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda sym, now: (True, "Open"))
     scanner = MarketScanner(["AAPL"], FakeStockClient(), logging.getLogger("test"))
@@ -952,7 +987,12 @@ def test_fresh_bar_with_previous_bar_succeeds(monkeypatch: pytest.MonkeyPatch) -
             # Includes the previous five-minute boundary at 10:05.
             # Completed bar at bar_time (10:10)
             bars.append(FakeBar(bar_time.replace(tzinfo=timezone.utc), 100, 150, 50, 100, 1000))
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     class FakeStrategyWithSignal:
         def analyze(self, snapshot):
@@ -1487,7 +1527,12 @@ def test_consecutive_submission_failures(monkeypatch: pytest.MonkeyPatch) -> Non
             bars.append(
                 FakeBar(expected_last_1m_bar_start, 100, 150, 50, 100, 1000)
             )
-            return FakeBarsResponse({req.symbol_or_symbols: bars})
+            symbols = (
+                req.symbol_or_symbols
+                if isinstance(req.symbol_or_symbols, (list, tuple))
+                else [req.symbol_or_symbols]
+            )
+            return FakeBarsResponse({symbol: bars for symbol in symbols})
 
     bot.stock_client = FakeStockClient()
     bot.scanner = MarketScanner(bot.global_universe, bot.stock_client, bot.logger)
