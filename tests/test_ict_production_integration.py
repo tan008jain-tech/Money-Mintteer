@@ -69,17 +69,64 @@ class FakeExecutionTradingClient:
         if order_class_value == "oco":
             self.oco_count += 1
             order_id = f"oco-order-{self.oco_count}"
+            group_id = f"oco-group-{self.oco_count}"
             if self.protection_mode == "reject":
                 raise ValueError("Order rejected by broker: OCO not accepted")
+
+            request_side = str(getattr(request.side, "value", request.side)).lower()
+            child_side = request.side
+            child_qty = float(request.qty)
+            child_stop = float(request.stop_loss.stop_price)
+            child_group_id = group_id
+            child_role = "stop_loss"
+            child_type = "stop"
+            parent_role = "take_profit"
+            parent_target = float(request.take_profit.limit_price)
+
+            if self.protection_mode == "bad_child_side":
+                child_side = "buy" if request_side == "sell" else "sell"
+            elif self.protection_mode == "bad_child_qty":
+                child_qty += 1.0
+            elif self.protection_mode == "bad_group_id":
+                child_group_id = f"{group_id}-mismatch"
+            elif self.protection_mode == "bad_child_stop":
+                child_stop += 0.01
+            elif self.protection_mode == "bad_child_type":
+                child_type = "limit"
+            elif self.protection_mode == "bad_child_role":
+                child_role = "take_profit"
+            elif self.protection_mode == "bad_parent_role":
+                parent_role = "stop_loss"
+            elif self.protection_mode == "bad_parent_target":
+                parent_target += 0.01
+
             legs = []
             if self.protection_mode != "unverified":
                 legs = [
-                    SimpleNamespace(id=f"{order_id}-tp", symbol=request.symbol, order_type="limit"),
-                    SimpleNamespace(id=f"{order_id}-sl", symbol=request.symbol, order_type="stop"),
+                    SimpleNamespace(
+                        id=f"{order_id}-sl",
+                        status="new",
+                        group_id=child_group_id,
+                        group_role=child_role,
+                        symbol=request.symbol,
+                        side=child_side,
+                        type=child_type,
+                        qty=str(child_qty),
+                        stop_price=str(child_stop),
+                        time_in_force=request.time_in_force,
+                    )
                 ]
             protection = SimpleNamespace(
                 id=order_id,
                 status="new",
+                group_id=group_id,
+                group_role=parent_role,
+                symbol=request.symbol,
+                side=request.side,
+                type="limit",
+                qty=str(request.qty),
+                limit_price=str(parent_target),
+                time_in_force=request.time_in_force,
                 order_class="oco",
                 legs=legs,
             )
@@ -539,6 +586,8 @@ def _execution_instruction(
     stop: float = 98.0,
     target: float = 105.0,
     timestamp_ns: int = 1000,
+    score: float = 4.0,
+    layer4_score: float = 0.0,
     zone_top: float = 101.0,
     zone_bot: float = 99.0,
 ) -> ICTExecutionInstruction:
@@ -552,10 +601,11 @@ def _execution_instruction(
         timestamp=datetime.now(timezone.utc),
         timestamp_ns=timestamp_ns,
         zone_type="disp_fvg",
-        score=4.0,
+        score=score,
         zone_top=zone_top,
         zone_bot=zone_bot,
         reason="phase2c_test",
+        layer4_score=layer4_score,
     )
 
 
@@ -735,6 +785,44 @@ def test_pending_orders_consume_capacity_and_duplicate_symbols_are_filtered(monk
     assert not tracker.is_executed("AAPL", "bull", "disp_fvg", 101.0, 99.0)
     assert tracker.is_executed("AAPL", "bull", "disp_fvg", 102.0, 100.0)
     assert tracker.is_executed("MSFT", "bull", "disp_fvg", 101.0, 99.0)
+
+
+def test_open_slots_prioritize_ict_confluence_then_layer4_score() -> None:
+    submitted_symbols: list[str] = []
+
+    class RecordingBroker(FakeExecutionTradingClient):
+        def submit_order(self, request):
+            order_class = getattr(request, "order_class", None)
+            order_class_value = (
+                order_class.value if hasattr(order_class, "value") else str(order_class or "")
+            ).lower()
+            client_order_id = str(getattr(request, "client_order_id", "") or "")
+            if order_class_value != "oco" and not client_order_id.startswith("mm-ict-emergency-"):
+                submitted_symbols.append(request.symbol)
+            return super().submit_order(request)
+
+    manager = LivePortfolioManager(
+        RecordingBroker(),
+        logging.getLogger("ict_cross_symbol_priority"),
+        stock_client=FakeQuoteClient({"AAPL": 100.0, "MSFT": 100.0, "NVDA": 100.0}),
+    )
+    settings = Settings(max_open_positions=1)
+    instructions = [
+        _execution_instruction("AAPL", score=4.0, layer4_score=0.99, timestamp_ns=1),
+        _execution_instruction("MSFT", score=7.0, layer4_score=0.60, timestamp_ns=2),
+        _execution_instruction("NVDA", score=7.0, layer4_score=0.85, timestamp_ns=3),
+    ]
+
+    sent = manager.submit_ict_instructions(
+        instructions,
+        locked_symbols=set(),
+        account_equity=100_000.0,
+        settings=settings,
+    )
+
+    assert sent == 1
+    # ICT confluence wins first; Layer 4 score breaks the tie between MSFT and NVDA.
+    assert submitted_symbols == ["NVDA"]
 
 
 def test_risk_or_capital_rejection_backfills_next_candidate(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1090,7 +1178,7 @@ def test_scanner_resumes_ict_acquisition_at_or_after_first_five_minute_close(
     scanner = MarketScanner(
         ["AAPL"], StockClient(), logging.getLogger("ict_after_opening_warmup")
     )
-    candidate = SimpleNamespace(symbol="AAPL")
+    candidate = SimpleNamespace(symbol="AAPL", score=0.73)
     monkeypatch.setattr(
         "money_mintter.core.live_bot.select_layer4_candidates",
         lambda pool, bars, max_candidates=8, **kwargs: [candidate],
@@ -1120,14 +1208,18 @@ def test_scanner_resumes_ict_acquisition_at_or_after_first_five_minute_close(
         b15_coverage=(),
     )
     instruction = _execution_instruction("AAPL")
+    generation_kwargs = []
     monkeypatch.setattr(
         "money_mintter.core.live_bot.generate_production_ict_signals",
-        lambda *args, **kwargs: (adapter_result, (instruction,)),
+        lambda *args, **kwargs: (
+            generation_kwargs.append(kwargs) or (adapter_result, (instruction,))
+        ),
     )
 
     instructions, _ = scanner.scan_universe(now_utc, set(), strategy=None)
 
     assert instructions == (instruction,)
+    assert generation_kwargs[0]["layer4_score"] == pytest.approx(0.73)
     assert len(acquisition_calls) == 1
     assert scanner.ict_attempts == 1
     assert scanner.ict_deferred == 0
@@ -1256,6 +1348,49 @@ def test_ict_marketable_limit_ioc_partial_fill_gets_oco_for_actual_quantity() ->
     assert float(protection_request.qty) == pytest.approx(2.0)
     assert protection_request.take_profit.limit_price == pytest.approx(105.0)
     assert protection_request.stop_loss.stop_price == pytest.approx(98.0)
+
+
+@pytest.mark.parametrize(
+    "protection_mode",
+    [
+        "unverified",
+        "bad_child_side",
+        "bad_child_qty",
+        "bad_group_id",
+        "bad_child_stop",
+        "bad_child_type",
+        "bad_child_role",
+        "bad_parent_role",
+        "bad_parent_target",
+    ],
+)
+def test_ict_oco_response_must_match_parent_and_child_protection(
+    protection_mode: str,
+) -> None:
+    unprotected_reasons: list[str] = []
+    client = FakeExecutionTradingClient(
+        entry_status="filled",
+        protection_mode=protection_mode,
+    )
+    manager = LivePortfolioManager(
+        client,
+        logging.getLogger(f"ict_oco_mismatch_{protection_mode}"),
+        stock_client=FakeQuoteClient({"AAPL": 100.0}),
+    )
+    manager.on_unprotected = unprotected_reasons.append
+
+    instruction = _execution_instruction("AAPL", score=5.0)
+    sent = manager.submit_ict_instructions(
+        [instruction],
+        locked_symbols=set(),
+        account_equity=100_000.0,
+        settings=Settings(),
+    )
+
+    assert sent == 0
+    assert manager.last_submit_failures == 1
+    assert len(client.requests) == 2
+    assert unprotected_reasons
 
 
 def test_ict_ioc_zero_fill_does_not_consume_slot_or_submit_exits() -> None:

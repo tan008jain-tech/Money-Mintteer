@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone, time as dt_time
 from math import isfinite
-from decimal import Decimal, ROUND_DOWN, ROUND_UP
+from decimal import Decimal, InvalidOperation, ROUND_DOWN, ROUND_UP
 from typing import Any
 from zoneinfo import ZoneInfo
 import socket
@@ -61,6 +61,112 @@ def _plain_for_journal(value: Any) -> Any:
     if isinstance(value, datetime):
         return value.isoformat()
     return str(value)
+
+
+def _broker_order_field(order: Any, name: str) -> Any:
+    if isinstance(order, dict):
+        return order.get(name)
+    return getattr(order, name, None)
+
+
+def _broker_order_text(order: Any, name: str) -> str:
+    value = _broker_order_field(order, name)
+    value = getattr(value, "value", value)
+    return str(value).strip().lower() if value is not None else ""
+
+
+def _broker_order_price_matches(order: Any, name: str, expected: Any) -> bool:
+    actual = _broker_order_field(order, name)
+    if actual is None or expected is None:
+        return False
+    try:
+        return Decimal(str(actual)) == Decimal(str(expected))
+    except (InvalidOperation, TypeError, ValueError):
+        return False
+
+
+def _verify_oco_protection_order(
+    order: Any,
+    *,
+    symbol: str,
+    side: Any,
+    quantity: float,
+    take_profit_price: float,
+    stop_loss_price: float,
+) -> tuple[bool, str]:
+    """Verify Alpaca's OCO take-profit parent and its linked stop-loss child.
+
+    Alpaca represents the OCO take-profit as the top-level order. Its nested
+    legs contain the linked stop-loss order, not two child orders. Alpaca's
+    group_id/group_role fields provide the authoritative parent/child linkage.
+    """
+    if order is None:
+        return False, "broker returned no OCO order"
+
+    expected_symbol = str(symbol).strip().upper()
+    expected_side = str(getattr(side, "value", side)).strip().lower()
+    parent_id = str(_broker_order_field(order, "id") or "").strip()
+    if not parent_id:
+        return False, "OCO parent is missing its broker order id"
+    if _broker_order_text(order, "order_class") != "oco":
+        return False, "OCO parent order_class is not oco"
+    if _broker_order_text(order, "group_role") != "take_profit":
+        return False, "OCO parent group_role is not take_profit"
+    parent_group_id = str(_broker_order_field(order, "group_id") or "").strip()
+    if not parent_group_id:
+        return False, "OCO parent is missing group_id"
+    if _broker_order_text(order, "symbol").upper() != expected_symbol:
+        return False, "OCO take-profit symbol does not match the filled position"
+    if _broker_order_text(order, "side") != expected_side:
+        return False, "OCO take-profit side does not close the filled position"
+    if _broker_order_text(order, "type") != "limit":
+        return False, "OCO take-profit order type is not limit"
+    if not _broker_order_price_matches(order, "qty", quantity):
+        return False, "OCO take-profit quantity does not match the filled quantity"
+    if not _broker_order_price_matches(order, "limit_price", take_profit_price):
+        return False, "OCO take-profit price does not match the requested target"
+    if _broker_order_text(order, "time_in_force") != "day":
+        return False, "OCO take-profit time-in-force is not day"
+
+    terminal_statuses = {"canceled", "expired", "rejected", "replaced", "done_for_day"}
+    parent_status = _broker_order_text(order, "status")
+    if parent_status in terminal_statuses:
+        return False, f"OCO take-profit is already terminal ({parent_status})"
+
+    legs = _broker_order_field(order, "legs")
+    if not isinstance(legs, (list, tuple)) or len(legs) != 1:
+        leg_count = len(legs) if isinstance(legs, (list, tuple)) else 0
+        return False, (
+            "OCO response must contain exactly one linked stop-loss child "
+            f"under the take-profit parent; found {leg_count}"
+        )
+
+    stop_leg = legs[0]
+    stop_leg_id = str(_broker_order_field(stop_leg, "id") or "").strip()
+    if not stop_leg_id or stop_leg_id == parent_id:
+        return False, "OCO stop-loss child is missing a distinct broker order id"
+    if _broker_order_text(stop_leg, "group_role") != "stop_loss":
+        return False, "OCO child group_role is not stop_loss"
+    if str(_broker_order_field(stop_leg, "group_id") or "").strip() != parent_group_id:
+        return False, "OCO parent and stop-loss child group_id values do not match"
+    if _broker_order_text(stop_leg, "symbol").upper() != expected_symbol:
+        return False, "OCO stop-loss symbol does not match the filled position"
+    if _broker_order_text(stop_leg, "side") != expected_side:
+        return False, "OCO stop-loss side does not close the filled position"
+    if _broker_order_text(stop_leg, "type") != "stop":
+        return False, "OCO stop-loss child order type is not stop"
+    if not _broker_order_price_matches(stop_leg, "qty", quantity):
+        return False, "OCO stop-loss quantity does not match the filled quantity"
+    if not _broker_order_price_matches(stop_leg, "stop_price", stop_loss_price):
+        return False, "OCO stop-loss price does not match the requested stop"
+    if _broker_order_text(stop_leg, "time_in_force") != "day":
+        return False, "OCO stop-loss time-in-force is not day"
+    child_status = _broker_order_text(stop_leg, "status")
+    if child_status in terminal_statuses:
+        return False, f"OCO stop-loss child is already terminal ({child_status})"
+
+    return True, ""
+
 
 
 class ConnectivityError(RuntimeError):
@@ -842,7 +948,12 @@ class MarketScanner:
 
                     diag = {}
                     adapter_res, instructions = generate_production_ict_signals(
-                        acq_result, now_utc, dedup_tracker=dedup, _allow_historical_evaluation=False, diagnostics=diag
+                        acq_result,
+                        now_utc,
+                        dedup_tracker=dedup,
+                        _allow_historical_evaluation=False,
+                        diagnostics=diag,
+                        layer4_score=getattr(item, "score", 0.0),
                     )
                     self.logger.info(
                         f"[ICT HTF Context] symbol={clean_symbol} "
@@ -1916,11 +2027,11 @@ class LivePortfolioManager:
         buying_power: float | None = None,
         execution_time_utc: datetime | None = None,
     ) -> int:
-        """Submit the newest eligible instruction per symbol within portfolio capacity.
+        """Submit the strongest eligible ICT setup per available portfolio slot.
 
-        Symbol order is preserved from the scanner; instructions within each symbol are
-        considered newest-first. A pre-submission rejection does not consume that symbol's
-        opportunity, while an attempted broker submission blocks same-symbol retries.
+        Signals within each symbol remain newest-first. Across symbols, higher ICT
+        confluence ranks first, followed by the Layer 4 candidate score.
+        Stable ties retain the scanner's Layer 4 order.
         """
         orders_sent = 0
         self.last_submit_failures = 0
@@ -1992,9 +2103,8 @@ class LivePortfolioManager:
         if dedup_tracker is not None:
             occupied_symbols.update(normalize_symbol(symbol) for symbol in dedup_tracker.pending_symbols)
 
-        # Preserve the scanner's first-seen symbol order, but inspect each symbol's
-        # instructions newest-first. This prevents an old setup from hiding a newer one
-        # without changing the cross-symbol Layer 4 priority.
+        # Keep each symbol's instructions newest-first, then allocate open slots
+        # to the strongest ICT setup. Stable ties retain the scanner's Layer 4 order.
         grouped_instructions: dict[str, list[ICTExecutionInstruction]] = {}
         for instruction in instructions:
             instruction_symbol = str(getattr(instruction, "symbol", "") or "").strip()
@@ -2017,9 +2127,25 @@ class LivePortfolioManager:
                 timestamp_ns_key = 0
             return timestamp_key, timestamp_ns_key
 
-        ordered_instructions: list[ICTExecutionInstruction] = []
-        for symbol_instructions in grouped_instructions.values():
+        def _priority_value(instruction: ICTExecutionInstruction, field_name: str) -> float:
+            try:
+                value = float(getattr(instruction, field_name, 0.0))
+            except (TypeError, ValueError):
+                return -1.0
+            return value if isfinite(value) else -1.0
+
+        symbol_groups = list(grouped_instructions.values())
+        for symbol_instructions in symbol_groups:
             symbol_instructions.sort(key=_instruction_order_key, reverse=True)
+        symbol_groups.sort(
+            key=lambda group: (
+                -_priority_value(group[0], "score"),
+                -_priority_value(group[0], "layer4_score"),
+            )
+        )
+
+        ordered_instructions: list[ICTExecutionInstruction] = []
+        for symbol_instructions in symbol_groups:
             ordered_instructions.extend(symbol_instructions)
 
         max_positions = settings.max_open_positions
@@ -2678,16 +2804,21 @@ class LivePortfolioManager:
                                 protection_intent_persisted = True
                             protection_order = self.trading_client.submit_order(oco_request)
                             protection_order_id = getattr(protection_order, "id", None)
-                            protection_class = getattr(protection_order, "order_class", None)
-                            protection_class_value = (
-                                protection_class.value
-                                if hasattr(protection_class, "value")
-                                else str(protection_class) if protection_class is not None else ""
-                            ).lower()
-                            protection_legs = getattr(protection_order, "legs", None) or []
+                            protection_verified, protection_verification_reason = (
+                                _verify_oco_protection_order(
+                                    protection_order,
+                                    symbol=sym,
+                                    side=exit_side,
+                                    quantity=filled_quantity,
+                                    take_profit_price=round(tp_price, 2),
+                                    stop_loss_price=round(sl_price, 2),
+                                )
+                            )
+                            # A submit acknowledgement may omit nested legs. Fetch the
+                            # nested representation once, then verify the actual parent
+                            # and its single linked stop-loss child before calling it protected.
                             if (
-                                protection_class_value == "oco"
-                                and len(protection_legs) < 2
+                                not protection_verified
                                 and protection_order_id
                                 and hasattr(self.trading_client, "get_order_by_id")
                             ):
@@ -2696,19 +2827,23 @@ class LivePortfolioManager:
                                     filter=GetOrderByIdRequest(nested=True),
                                 )
                                 protection_order = nested_protection
-                                protection_class = getattr(protection_order, "order_class", None)
-                                protection_class_value = (
-                                    protection_class.value
-                                    if hasattr(protection_class, "value")
-                                    else str(protection_class) if protection_class is not None else ""
-                                ).lower()
-                                protection_legs = getattr(protection_order, "legs", None) or []
-
-                            protection_verified = (
-                                protection_class_value == "oco"
-                                and isinstance(protection_legs, list)
-                                and len(protection_legs) >= 2
-                            )
+                                protection_order_id = getattr(protection_order, "id", None)
+                                protection_verified, protection_verification_reason = (
+                                    _verify_oco_protection_order(
+                                        protection_order,
+                                        symbol=sym,
+                                        side=exit_side,
+                                        quantity=filled_quantity,
+                                        take_profit_price=round(tp_price, 2),
+                                        stop_loss_price=round(sl_price, 2),
+                                    )
+                                )
+                            protection_legs = getattr(protection_order, "legs", None) or []
+                            if not protection_verified:
+                                self.logger.error(
+                                    f"[Protection] OCO response did not verify for {sym}: "
+                                    f"{protection_verification_reason}"
+                                )
                         except Exception as protection_exception:
                             protection_error = protection_exception
                             protection_verified = False
@@ -2779,7 +2914,8 @@ class LivePortfolioManager:
                             reason_msg = (
                                 f"OCO protection was not verified for {sym}, "
                                 f"entry_order_id={entry_order_id}, "
-                                f"protective_order_id={getattr(protection_order, 'id', None)}"
+                                f"protective_order_id={getattr(protection_order, 'id', None)}, "
+                                f"details={protection_verification_reason or 'broker verification error'}"
                             )
                             if self.order_journal is not None:
                                 try:

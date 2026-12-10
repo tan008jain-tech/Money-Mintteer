@@ -265,6 +265,7 @@ class ICTExecutionInstruction:
     target_source: str = ""
     reward_risk: float = 0.0
     is_diagnostic: bool = field(default=False)
+    layer4_score: float = 0.0
 
 
 def generate_production_ict_signals(
@@ -274,6 +275,7 @@ def generate_production_ict_signals(
     dedup_tracker: ICTDeduplicationTracker | None = None,
     _allow_historical_evaluation: bool = False,
     diagnostics: dict | None = None,
+    layer4_score: float = 0.0,
 ) -> tuple[ICTAdapterResult, tuple[ICTExecutionInstruction, ...]]:
     """
     Run production ICT signal generation bridge:
@@ -330,6 +332,13 @@ def generate_production_ict_signals(
 
     instructions: list[ICTExecutionInstruction] = []
     symbol = acquisition_result.symbol
+    try:
+        layer4_priority_score = float(layer4_score)
+    except (TypeError, ValueError):
+        layer4_priority_score = 0.0
+    if not isfinite(layer4_priority_score):
+        layer4_priority_score = 0.0
+    layer4_priority_score = min(1.0, max(0.0, layer4_priority_score))
     raw_entries_count = 0
     entry_mode_passes_count = 0
     expired_signal_count = 0
@@ -479,6 +488,7 @@ def generate_production_ict_signals(
                         target_source=target_source,
                         reward_risk=reward_risk,
                         is_diagnostic=False,
+                        layer4_score=layer4_priority_score,
                     )
                 )
 
