@@ -26,10 +26,16 @@ def test_layer4_pipeline_integration_requirements(monkeypatch: pytest.MonkeyPatc
             self.data = data
 
     requested_timeframes = []
+    requested_symbols = []
+    requested_feeds = []
 
     class FakeStockClient:
         def get_stock_bars(self, req):
             requested_timeframes.append(req.timeframe)
+            requested_symbols.extend(
+                req.symbol_or_symbols if isinstance(req.symbol_or_symbols, list) else [req.symbol_or_symbols]
+            )
+            requested_feeds.append(req.feed)
             end_dt = getattr(req, 'end', datetime.now(timezone.utc))
             if end_dt.tzinfo is None:
                 end_dt = end_dt.replace(tzinfo=timezone.utc)
@@ -53,6 +59,9 @@ def test_layer4_pipeline_integration_requirements(monkeypatch: pytest.MonkeyPatc
     assert len(requested_timeframes) > 0
     for tf in requested_timeframes:
         assert tf.amount == 1
+    from alpaca.data.enums import DataFeed
+    assert "SPY" in requested_symbols
+    assert all(feed == DataFeed.SIP for feed in requested_feeds)
     assert len(analyzed) <= 8
 
 

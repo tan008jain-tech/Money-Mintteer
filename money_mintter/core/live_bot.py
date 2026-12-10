@@ -33,6 +33,7 @@ from money_mintter.core.killswitch import KillSwitch
 from money_mintter.core.risk import RiskEngine
 from money_mintter.core.session_lock import SessionLock
 from money_mintter.core.selector import select_layer4_candidates
+from money_mintter.core.sectors import sector_benchmarks_for_symbols
 from money_mintter.domain import Side
 from money_mintter.strategy import Candle, LiquiditySweepReversalStrategy, MultiTimeframeSeries, StrategyConfig, Timeframe
 from money_mintter.strategy.ict.acquisition import fetch_ict_market_data
@@ -595,9 +596,102 @@ class MarketScanner:
             fresh_bars_dict[symbol] = list(candles)
         bars_dict = fresh_bars_dict
 
-        layer4_selected = select_layer4_candidates(pool_input, bars_dict, max_candidates=8)
+        # Fetch current SIP benchmark bars for the exact same Layer 4 comparison
+        # window. SPY is mandatory; sector ETFs are requested only when the pool
+        # contains symbols covered by the curated sector map.
+        sector_etfs = sector_benchmarks_for_symbols(pool_input)
+        benchmark_symbols = ["SPY", *sector_etfs]
+        benchmark_bars_dict: dict[str, list[Candle]] = {
+            symbol: [] for symbol in benchmark_symbols
+        }
+        benchmark_start = now_utc - timedelta(minutes=45)
+        try:
+            benchmark_request = StockBarsRequest(
+                symbol_or_symbols=benchmark_symbols,
+                timeframe=TimeFrame(1, TimeFrameUnit.Minute),
+                start=benchmark_start,
+                end=now_utc,
+                feed=self.data_feed,
+            )
+            benchmark_response = self.stock_client.get_stock_bars(benchmark_request)
+            benchmark_data = {
+                str(symbol).upper(): bars
+                for symbol, bars in (getattr(benchmark_response, "data", {}) or {}).items()
+            }
+            for benchmark_symbol in benchmark_symbols:
+                converted: dict[datetime, Candle] = {}
+                for bar in benchmark_data.get(benchmark_symbol, []):
+                    try:
+                        timestamp = bar.timestamp
+                        timestamp = (
+                            timestamp.replace(tzinfo=timezone.utc)
+                            if timestamp.tzinfo is None
+                            else timestamp.astimezone(timezone.utc)
+                        )
+                        candle = Candle(
+                            symbol=benchmark_symbol,
+                            timestamp=timestamp,
+                            open=float(bar.open),
+                            high=float(bar.high),
+                            low=float(bar.low),
+                            close=float(bar.close),
+                            volume=float(bar.volume),
+                        )
+                    except (AttributeError, TypeError, ValueError) as bar_error:
+                        self.logger.warning(
+                            f"[Layer 4 Benchmark] Excluding malformed {benchmark_symbol} bar: {bar_error}"
+                        )
+                        continue
+                    if candle.timestamp + timedelta(minutes=1) <= now_utc:
+                        converted[candle.timestamp] = candle
+
+                candles = sorted(converted.values(), key=lambda candle: candle.timestamp)
+                if not candles or candles[-1].timestamp < expected_last_1m_bar_start:
+                    self.logger.warning(
+                        f"[Layer 4 Benchmark] {benchmark_symbol} missing fresh completed SIP 1m data; "
+                        "benchmark contribution unavailable."
+                    )
+                    candles = []
+                benchmark_bars_dict[benchmark_symbol] = candles
+        except Exception as benchmark_error:
+            self.logger.error(
+                f"[Layer 4 Benchmark] SIP benchmark acquisition failed: {benchmark_error}; "
+                "new candidate selection will fail closed."
+            )
+            benchmark_bars_dict = {symbol: [] for symbol in benchmark_symbols}
+
+        spy_bars = benchmark_bars_dict.get("SPY", [])
+        if not spy_bars:
+            self.logger.warning(
+                "[Layer 4 Selector] Fresh SPY benchmark unavailable; rejecting new candidate selection."
+            )
+        self.logger.info(
+            f"[Layer 4 Benchmark] feed={getattr(self.data_feed, 'value', self.data_feed)} "
+            f"SPY bars={len(spy_bars)} "
+            f"sector_benchmarks={{{', '.join(f'{etf}:{len(benchmark_bars_dict.get(etf, []))}' for etf in sector_etfs)}}}"
+        )
+
+        layer4_selected = select_layer4_candidates(
+            pool_input,
+            bars_dict,
+            max_candidates=8,
+            spy_bars=spy_bars,
+            sector_bars_dict=benchmark_bars_dict,
+        )
         self.last_l4_selected = len(layer4_selected)
-        self.logger.info(f"[Layer 4 Selector] Selected {len(layer4_selected)} candidates from pool of {len(pool_input)} symbols.")
+        self.logger.info(
+            f"[Layer 4 Selector] Selected {len(layer4_selected)} candidates "
+            f"from pool of {len(pool_input)} symbols."
+        )
+        for rank, candidate in enumerate(layer4_selected, start=1):
+            self.logger.info(
+                f"[Layer 4 Rank] rank={rank} symbol={candidate.symbol} score={candidate.score:.3f} "
+                f"activity={candidate.s_act if candidate.s_act is not None else 'missing'} "
+                f"spy_rs={candidate.s_rs_spy:.3f} sector_rs={candidate.s_rs_sector:.3f} "
+                f"sector_etf={candidate.sector_etf or 'unmapped'} "
+                f"sector_data={'yes' if candidate.has_sector_benchmark else 'neutral'} "
+                f"location={candidate.s_location:.3f} movement={candidate.s_move:.3f}"
+            )
 
         if strategy is not None:
             for item in layer4_selected:
