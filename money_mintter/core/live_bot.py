@@ -26,6 +26,7 @@ from alpaca.common.exceptions import APIError
 
 from money_mintter.config import Settings
 from money_mintter.core.logging_storage import create_logging_file_handlers
+from money_mintter.core.sip_quote_stream import SIPQuoteStream
 from money_mintter.core.order_journal import OrderLifecycleJournal, snapshot_order, MONEY_MINTTER_CLIENT_ORDER_PREFIX, EXIT_ROLES
 from money_mintter.core.eligibility import StructuralEligibilityEngine
 from money_mintter.core.suitability import DailySuitabilityEngine
@@ -927,11 +928,13 @@ class LivePortfolioManager:
         logger: logging.Logger,
         stock_client: StockHistoricalDataClient | None = None,
         order_journal: OrderLifecycleJournal | None = None,
+        quote_stream: SIPQuoteStream | None = None,
     ) -> None:
         self.trading_client = trading_client
         self.logger = logger
         self.stock_client = stock_client
         self.order_journal = order_journal
+        self.quote_stream = quote_stream
         self.order_journal_healthy = True
         self.last_order_journal_reconciliation_error: Exception | None = None
         self.last_equity: float | None = None
@@ -948,9 +951,13 @@ class LivePortfolioManager:
         settings: Settings,
     ) -> tuple[float, float, float] | None:
         """Return (executable price, bid, ask) from a fresh validated quote."""
-        if self.stock_client is None or not hasattr(self.stock_client, "get_stock_latest_quote"):
+        if self.quote_stream is None and (
+            self.stock_client is None
+            or not hasattr(self.stock_client, "get_stock_latest_quote")
+        ):
             self.logger.info(
-                f"Skipping {symbol}: latest-quote client unavailable [REJECTED_QUOTE_CLIENT_UNAVAILABLE]"
+                f"Skipping {symbol}: SIP quote stream and latest-quote client unavailable "
+                "[REJECTED_QUOTE_CLIENT_UNAVAILABLE]"
             )
             return None
         if not isfinite(signal_entry_price) or signal_entry_price <= 0:
@@ -970,15 +977,24 @@ class LivePortfolioManager:
         feed_label = "SIP NBBO" if feed_enum == DataFeed.SIP else "IEX reference quote"
 
         try:
-            request = StockLatestQuoteRequest(symbol_or_symbols=[symbol], feed=feed_enum)
-            response = self.stock_client.get_stock_latest_quote(request)
-            if isinstance(response, dict):
-                quote = response.get(symbol) or response.get(symbol.upper())
+            if self.quote_stream is not None:
+                quote = self.quote_stream.get_latest_quote(
+                    symbol,
+                    max_age_seconds=settings.quote_max_age_seconds,
+                    max_future_skew_seconds=settings.quote_max_future_skew_seconds,
+                    wait_seconds=settings.quote_stream_wait_seconds,
+                )
+                feed_label = "SIP WebSocket NBBO"
             else:
-                quote = getattr(response, symbol, None) or getattr(response, symbol.upper(), None)
+                request = StockLatestQuoteRequest(symbol_or_symbols=[symbol], feed=feed_enum)
+                response = self.stock_client.get_stock_latest_quote(request)
+                if isinstance(response, dict):
+                    quote = response.get(symbol) or response.get(symbol.upper())
+                else:
+                    quote = getattr(response, symbol, None) or getattr(response, symbol.upper(), None)
             if quote is None:
                 self.logger.info(
-                    f"Skipping {symbol}: no latest quote returned from {feed_label} "
+                    f"Skipping {symbol}: no fresh quote returned from {feed_label} "
                     "[REJECTED_QUOTE_MISSING]"
                 )
                 return None
@@ -2100,6 +2116,16 @@ class LivePortfolioManager:
                 continue
 
             eligible.append(inst)
+
+        if self.quote_stream is not None and eligible:
+            try:
+                self.quote_stream.subscribe(inst.symbol for inst in eligible)
+            except Exception as exc:
+                self.logger.critical(
+                    f"[SIP Quote Stream] Could not subscribe eligible execution symbols: {exc}. "
+                    "No entries will be submitted."
+                )
+                return 0
 
         attempted_symbols: set[str] = set()
         for inst in eligible:
@@ -3224,6 +3250,12 @@ class LiveMarketBot:
         try:
             self.trading_client = _create_trading_client(self.settings, api_key or "mock_key", secret_key or "mock_secret")
             self.stock_client = StockHistoricalDataClient(api_key=api_key or "mock_key", secret_key=secret_key or "mock_secret")
+            self.quote_stream = SIPQuoteStream(
+                api_key=api_key or "mock_key",
+                secret_key=secret_key or "mock_secret",
+                logger=self.logger,
+                data_timeout_seconds=60.0,
+            )
             apply_default_timeout(self.trading_client, self.settings.http_connect_timeout_seconds, self.settings.http_read_timeout_seconds)
             apply_default_timeout(self.stock_client, self.settings.http_connect_timeout_seconds, self.settings.http_read_timeout_seconds)
         except Exception as exc:
@@ -3238,6 +3270,7 @@ class LiveMarketBot:
             self.logger,
             stock_client=self.stock_client,
             order_journal=self.order_journal,
+            quote_stream=self.quote_stream,
         )
         self.portfolio_manager.on_unprotected = lambda reason: self.kill_switch.trip(reason)
 
@@ -3896,6 +3929,12 @@ class LiveMarketBot:
             return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
 
     def _log_session_summary(self, status: str, cycles: int, orders_sent: int, errors: int) -> None:
+        quote_stream = getattr(self, "quote_stream", None)
+        if quote_stream is not None:
+            try:
+                quote_stream.stop()
+            except Exception as exc:
+                self.logger.warning("[SIP Quote Stream] Shutdown failed: %s", exc)
         flatten_errors = getattr(self.portfolio_manager, "last_flatten_errors", 0)
         snapshot_verified = bool(
             self.latest_state.get("final_account_snapshot_verified", False)

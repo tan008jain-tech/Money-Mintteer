@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import logging
+import math
+import threading
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any, Callable, Iterable
+
+from alpaca.data.enums import DataFeed
+from alpaca.data.live import StockDataStream
+
+
+@dataclass(frozen=True, slots=True)
+class SIPQuote:
+    symbol: str
+    timestamp: datetime
+    bid_price: float
+    ask_price: float
+    bid_size: float | None = None
+    ask_size: float | None = None
+
+
+class SIPQuoteStream:
+    """Thread-owned Alpaca SIP WebSocket quote stream with a freshness-checked cache.
+
+    The stream is started lazily when the first eligible execution symbols are
+    known. A single connection is reused, and additional symbols are subscribed
+    dynamically. There is deliberately no REST/IEX fallback: if SIP streaming
+    is unavailable or stale, the caller receives no executable quote.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        secret_key: str,
+        logger: logging.Logger,
+        *,
+        data_timeout_seconds: float = 60.0,
+        stream_factory: Callable[..., Any] | None = None,
+    ) -> None:
+        if data_timeout_seconds <= 0 or not math.isfinite(data_timeout_seconds):
+            raise ValueError("data_timeout_seconds must be finite and positive")
+        self.api_key = api_key
+        self.secret_key = secret_key
+        self.logger = logger
+        self.data_timeout_seconds = float(data_timeout_seconds)
+        self.stream_factory = stream_factory or StockDataStream
+        self._condition = threading.Condition(threading.RLock())
+        self._stream: Any | None = None
+        self._thread: threading.Thread | None = None
+        self._quotes: dict[str, SIPQuote] = {}
+        self._subscribed: set[str] = set()
+        self._last_error: BaseException | None = None
+        self._run_finished = False
+        self._stop_requested = False
+
+    @staticmethod
+    def _read(value: Any, field: str, default: Any = None) -> Any:
+        if isinstance(value, dict):
+            return value.get(field, default)
+        return getattr(value, field, default)
+
+    @staticmethod
+    def _normalise_symbols(symbols: Iterable[str]) -> tuple[str, ...]:
+        return tuple(sorted({str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()}))
+
+    async def _handle_quote(self, quote: Any) -> None:
+        symbol = str(self._read(quote, "symbol", "") or "").strip().upper()
+        timestamp = self._read(quote, "timestamp")
+        if not symbol or not isinstance(timestamp, datetime):
+            return
+        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
+            timestamp = timestamp.replace(tzinfo=timezone.utc)
+        try:
+            bid = float(self._read(quote, "bid_price", 0.0) or 0.0)
+            ask = float(self._read(quote, "ask_price", 0.0) or 0.0)
+            bid_size_raw = self._read(quote, "bid_size")
+            ask_size_raw = self._read(quote, "ask_size")
+            bid_size = None if bid_size_raw is None else float(bid_size_raw)
+            ask_size = None if ask_size_raw is None else float(ask_size_raw)
+        except (TypeError, ValueError):
+            return
+        if (
+            not math.isfinite(bid)
+            or not math.isfinite(ask)
+            or bid <= 0
+            or ask <= 0
+            or bid >= ask
+        ):
+            return
+        if bid_size is not None and (not math.isfinite(bid_size) or bid_size < 0):
+            bid_size = None
+        if ask_size is not None and (not math.isfinite(ask_size) or ask_size < 0):
+            ask_size = None
+        record = SIPQuote(
+            symbol=symbol,
+            timestamp=timestamp.astimezone(timezone.utc),
+            bid_price=bid,
+            ask_price=ask,
+            bid_size=bid_size,
+            ask_size=ask_size,
+        )
+        with self._condition:
+            self._quotes[symbol] = record
+            self._condition.notify_all()
+
+    def _run(self) -> None:
+        try:
+            self._stream.run()
+        except BaseException as exc:
+            with self._condition:
+                self._last_error = exc
+                self._run_finished = True
+                self._condition.notify_all()
+            self.logger.error("[SIP Quote Stream] WebSocket stopped with error: %s", exc)
+            return
+        with self._condition:
+            self._run_finished = True
+            self._condition.notify_all()
+
+    def subscribe(self, symbols: Iterable[str]) -> None:
+        requested = self._normalise_symbols(symbols)
+        if not requested:
+            return
+        with self._condition:
+            if self._stop_requested:
+                raise RuntimeError("SIP quote stream has already been stopped")
+            new_symbols = tuple(symbol for symbol in requested if symbol not in self._subscribed)
+            if not new_symbols:
+                return
+            if self._stream is None:
+                self._stream = self.stream_factory(
+                    self.api_key,
+                    self.secret_key,
+                    feed=DataFeed.SIP,
+                    data_timeout=self.data_timeout_seconds,
+                )
+                self._stream.subscribe_quotes(self._handle_quote, *new_symbols)
+                self._subscribed.update(new_symbols)
+                self._thread = threading.Thread(
+                    target=self._run,
+                    name="money-mintter-sip-quotes",
+                    daemon=True,
+                )
+                self._thread.start()
+                self.logger.info(
+                    "[SIP Quote Stream] Starting SIP WebSocket; symbols=%s data_timeout=%.1fs",
+                    ",".join(new_symbols),
+                    self.data_timeout_seconds,
+                )
+                return
+            if self._run_finished:
+                raise RuntimeError(
+                    f"SIP quote stream is no longer running: {self._last_error or 'stream stopped'}"
+                )
+            self._stream.subscribe_quotes(self._handle_quote, *new_symbols)
+            self._subscribed.update(new_symbols)
+            self.logger.info(
+                "[SIP Quote Stream] Added quote subscriptions: %s",
+                ",".join(new_symbols),
+            )
+
+    def get_latest_quote(
+        self,
+        symbol: str,
+        *,
+        max_age_seconds: float,
+        max_future_skew_seconds: float = 2.0,
+        wait_seconds: float = 5.0,
+    ) -> SIPQuote | None:
+        if max_age_seconds <= 0 or max_future_skew_seconds < 0 or wait_seconds < 0:
+            raise ValueError("quote age/skew must be valid and wait_seconds must be nonnegative")
+        normalized = str(symbol).strip().upper()
+        if not normalized:
+            return None
+        self.subscribe((normalized,))
+        deadline = time.monotonic() + wait_seconds
+        with self._condition:
+            while True:
+                quote = self._quotes.get(normalized)
+                if quote is not None:
+                    age = (
+                        datetime.now(timezone.utc) - quote.timestamp
+                    ).total_seconds()
+                    if -max_future_skew_seconds <= age <= max_age_seconds:
+                        return quote
+                if self._run_finished or self._stop_requested:
+                    return None
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                self._condition.wait(timeout=remaining)
+
+    @property
+    def last_error(self) -> BaseException | None:
+        with self._condition:
+            return self._last_error
+
+    @property
+    def subscribed_symbols(self) -> tuple[str, ...]:
+        with self._condition:
+            return tuple(sorted(self._subscribed))
+
+    def stop(self, *, join_timeout_seconds: float = 5.0) -> None:
+        with self._condition:
+            self._stop_requested = True
+            stream = self._stream
+            thread = self._thread
+            self._condition.notify_all()
+        if stream is not None:
+            stop = getattr(stream, "stop", None)
+            if callable(stop):
+                try:
+                    stop()
+                except Exception as exc:
+                    self.logger.warning("[SIP Quote Stream] Stop signal failed: %s", exc)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=max(0.0, float(join_timeout_seconds)))
+            if thread.is_alive():
+                self.logger.warning("[SIP Quote Stream] Stream thread did not stop within %.1fs", join_timeout_seconds)
