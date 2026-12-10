@@ -5,6 +5,8 @@ from decimal import Decimal
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
+import pytest
+
 from alpaca.trading.enums import OrderType
 
 from money_mintter.core.order_journal import OrderLifecycleJournal, snapshot_order
