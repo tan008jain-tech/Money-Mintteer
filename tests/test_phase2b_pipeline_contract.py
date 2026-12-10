@@ -206,7 +206,7 @@ def test_normal_layer1_layer2_layer4_pipeline(monkeypatch):
 
     selector_inputs: list[list[str]] = []
 
-    def selector_spy(symbols, bars_dict, max_candidates=8):
+    def selector_spy(symbols, bars_dict, max_candidates=8, **kwargs):
         selector_inputs.append(list(symbols))
         return []
 

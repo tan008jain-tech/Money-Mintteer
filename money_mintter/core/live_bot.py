@@ -596,88 +596,104 @@ class MarketScanner:
             fresh_bars_dict[symbol] = list(candles)
         bars_dict = fresh_bars_dict
 
-        # Fetch current SIP benchmark bars for the exact same Layer 4 comparison
-        # window. SPY is mandatory; sector ETFs are requested only when the pool
-        # contains symbols covered by the curated sector map.
-        sector_etfs = sector_benchmarks_for_symbols(pool_input)
-        benchmark_symbols = ["SPY", *sector_etfs]
+        # Only request benchmark data when at least one candidate has enough
+        # completed bars to produce an ATR-normalised movement measurement.
+        # This also avoids an unnecessary API call after a complete stock-data
+        # outage or when a scanner fixture has no usable bars.
+        can_rank_candidate = any(len(candles) >= 15 for candles in bars_dict.values())
+        sector_etfs = sector_benchmarks_for_symbols(pool_input) if can_rank_candidate else ()
+        benchmark_symbols = ["SPY", *sector_etfs] if can_rank_candidate else []
         benchmark_bars_dict: dict[str, list[Candle]] = {
             symbol: [] for symbol in benchmark_symbols
         }
-        benchmark_start = now_utc - timedelta(minutes=45)
-        try:
-            benchmark_request = StockBarsRequest(
-                symbol_or_symbols=benchmark_symbols,
-                timeframe=TimeFrame(1, TimeFrameUnit.Minute),
-                start=benchmark_start,
-                end=now_utc,
-                feed=self.data_feed,
-            )
-            benchmark_response = self.stock_client.get_stock_bars(benchmark_request)
-            benchmark_data = {
-                str(symbol).upper(): bars
-                for symbol, bars in (getattr(benchmark_response, "data", {}) or {}).items()
-            }
-            for benchmark_symbol in benchmark_symbols:
-                converted: dict[datetime, Candle] = {}
-                for bar in benchmark_data.get(benchmark_symbol, []):
-                    try:
-                        timestamp = bar.timestamp
-                        timestamp = (
-                            timestamp.replace(tzinfo=timezone.utc)
-                            if timestamp.tzinfo is None
-                            else timestamp.astimezone(timezone.utc)
-                        )
-                        candle = Candle(
-                            symbol=benchmark_symbol,
-                            timestamp=timestamp,
-                            open=float(bar.open),
-                            high=float(bar.high),
-                            low=float(bar.low),
-                            close=float(bar.close),
-                            volume=float(bar.volume),
-                        )
-                    except (AttributeError, TypeError, ValueError) as bar_error:
-                        self.logger.warning(
-                            f"[Layer 4 Benchmark] Excluding malformed {benchmark_symbol} bar: {bar_error}"
-                        )
-                        continue
-                    if candle.timestamp + timedelta(minutes=1) <= now_utc:
-                        converted[candle.timestamp] = candle
-
-                candles = sorted(converted.values(), key=lambda candle: candle.timestamp)
-                if not candles or candles[-1].timestamp < expected_last_1m_bar_start:
-                    self.logger.warning(
-                        f"[Layer 4 Benchmark] {benchmark_symbol} missing fresh completed SIP 1m data; "
-                        "benchmark contribution unavailable."
+        if benchmark_symbols:
+            benchmark_start = now_utc - timedelta(minutes=45)
+            try:
+                benchmark_request = StockBarsRequest(
+                    symbol_or_symbols=benchmark_symbols,
+                    timeframe=TimeFrame(1, TimeFrameUnit.Minute),
+                    start=benchmark_start,
+                    end=now_utc,
+                    feed=self.data_feed,
+                )
+                benchmark_response = self.stock_client.get_stock_bars(benchmark_request)
+                benchmark_data: dict[str, list[Any]] = {}
+                raw_benchmark_data = getattr(benchmark_response, "data", {}) or {}
+                for response_symbol, response_bars in raw_benchmark_data.items():
+                    # Alpaca normally returns one mapping entry per requested symbol.
+                    # Some provider adapters key a batch by the full symbol list.
+                    response_symbols = (
+                        response_symbol
+                        if isinstance(response_symbol, (list, tuple))
+                        else (response_symbol,)
                     )
-                    candles = []
-                benchmark_bars_dict[benchmark_symbol] = candles
-        except Exception as benchmark_error:
-            self.logger.error(
-                f"[Layer 4 Benchmark] SIP benchmark acquisition failed: {benchmark_error}; "
-                "new candidate selection will fail closed."
-            )
-            benchmark_bars_dict = {symbol: [] for symbol in benchmark_symbols}
+                    for response_symbol_item in response_symbols:
+                        benchmark_data[str(response_symbol_item).upper()] = list(response_bars or [])
+                for benchmark_symbol in benchmark_symbols:
+                    converted: dict[datetime, Candle] = {}
+                    for bar in benchmark_data.get(benchmark_symbol, []):
+                        try:
+                            timestamp = bar.timestamp
+                            timestamp = (
+                                timestamp.replace(tzinfo=timezone.utc)
+                                if timestamp.tzinfo is None
+                                else timestamp.astimezone(timezone.utc)
+                            )
+                            candle = Candle(
+                                symbol=benchmark_symbol,
+                                timestamp=timestamp,
+                                open=float(bar.open),
+                                high=float(bar.high),
+                                low=float(bar.low),
+                                close=float(bar.close),
+                                volume=float(bar.volume),
+                            )
+                        except (AttributeError, TypeError, ValueError) as bar_error:
+                            self.logger.warning(
+                                f"[Layer 4 Benchmark] Excluding malformed {benchmark_symbol} bar: {bar_error}"
+                            )
+                            continue
+                        if candle.timestamp + timedelta(minutes=1) <= now_utc:
+                            converted[candle.timestamp] = candle
 
-        spy_bars = benchmark_bars_dict.get("SPY", [])
-        if not spy_bars:
+                    candles = sorted(converted.values(), key=lambda candle: candle.timestamp)
+                    if not candles or candles[-1].timestamp < expected_last_1m_bar_start:
+                        self.logger.warning(
+                            f"[Layer 4 Benchmark] {benchmark_symbol} missing fresh completed SIP 1m data; "
+                            "benchmark contribution unavailable."
+                        )
+                        candles = []
+                    benchmark_bars_dict[benchmark_symbol] = candles
+            except Exception as benchmark_error:
+                self.logger.error(
+                    f"[Layer 4 Benchmark] SIP benchmark acquisition failed: {benchmark_error}; "
+                    "new candidate selection will fail closed."
+                )
+                benchmark_bars_dict = {symbol: [] for symbol in benchmark_symbols}
+
+        spy_bars = benchmark_bars_dict.get("SPY", []) if can_rank_candidate else None
+        if can_rank_candidate and not spy_bars:
             self.logger.warning(
                 "[Layer 4 Selector] Fresh SPY benchmark unavailable; rejecting new candidate selection."
             )
         self.logger.info(
             f"[Layer 4 Benchmark] feed={getattr(self.data_feed, 'value', self.data_feed)} "
-            f"SPY bars={len(spy_bars)} "
+            f"SPY bars={len(spy_bars or [])} "
             f"sector_benchmarks={{{', '.join(f'{etf}:{len(benchmark_bars_dict.get(etf, []))}' for etf in sector_etfs)}}}"
         )
 
-        layer4_selected = select_layer4_candidates(
-            pool_input,
-            bars_dict,
-            max_candidates=8,
-            spy_bars=spy_bars,
-            sector_bars_dict=benchmark_bars_dict,
-        )
+        # Keep the legacy three-argument call for cases where no stock candidate
+        # can possibly be ranked; there is no benchmark-relative decision to make.
+        if can_rank_candidate:
+            layer4_selected = select_layer4_candidates(
+                pool_input,
+                bars_dict,
+                max_candidates=8,
+                spy_bars=spy_bars or [],
+                sector_bars_dict=benchmark_bars_dict,
+            )
+        else:
+            layer4_selected = select_layer4_candidates(pool_input, bars_dict, max_candidates=8)
         self.last_l4_selected = len(layer4_selected)
         self.logger.info(
             f"[Layer 4 Selector] Selected {len(layer4_selected)} candidates "

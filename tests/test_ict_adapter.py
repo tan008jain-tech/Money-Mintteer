@@ -665,7 +665,7 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
             return type("Resp", (), {"data": {}, "next_page_token": None})()
 
     scanner = MarketScanner(["AAPL"], MockClientZero(), logger)
-    monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates=8: [])
+    monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates=8, **kwargs: [])
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda s, n: (True, "Open"))
 
     instructions, _ = scanner.scan_universe(datetime.now(timezone.utc), set(), strategy=None)
@@ -679,7 +679,7 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
             return type("Resp", (), {"data": {"AAPL": bars, "MSFT": bars}, "next_page_token": None})()
 
     scanner_mixed = MarketScanner(["AAPL", "MSFT"], MockClientMixed(), logger)
-    monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates=8: [type("C", (), {"symbol": "AAPL"})(), type("C", (), {"symbol": "MSFT"})()])
+    monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates=8, **kwargs: [type("C", (), {"symbol": "AAPL"})(), type("C", (), {"symbol": "MSFT"})()])
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda s, n: (True, "Open"))
 
     def mock_fetch(client, sym, start, end, feed="iex"):

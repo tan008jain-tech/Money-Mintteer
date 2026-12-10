@@ -309,7 +309,7 @@ def test_market_scanner_ict_historical_lookback_window(monkeypatch: pytest.Monke
     scanner._candle_cache["AAPL"] = cached_candles
 
     mock_candidate = type("Candidate", (), {"symbol": "AAPL"})()
-    monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates: [mock_candidate])
+    monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates, **kwargs: [mock_candidate])
 
     class CaptureStop(BaseException):
         pass
@@ -362,7 +362,7 @@ def test_scanner_filters_stale_bars_before_layer4(
     scanner = MarketScanner(["AAPL"], StockClient(), logging.getLogger("layer4_freshness"))
     selector_inputs: list[list[str]] = []
 
-    def selector_spy(pool, bars, max_candidates=8):
+    def selector_spy(pool, bars, max_candidates=8, **kwargs):
         selector_inputs.append(list(bars))
         return []
 
@@ -419,7 +419,7 @@ def test_scanner_excludes_malformed_symbol_bars_without_aborting_other_symbols(
     )
     selector_inputs: list[list[str]] = []
 
-    def selector_spy(pool, bars, max_candidates=8):
+    def selector_spy(pool, bars, max_candidates=8, **kwargs):
         selector_inputs.append(list(bars))
         return []
 
@@ -550,7 +550,7 @@ def test_scanner_uses_timeframe_specific_ict_freshness_gates(
     candidate = SimpleNamespace(symbol="AAPL")
     monkeypatch.setattr(
         "money_mintter.core.live_bot.select_layer4_candidates",
-        lambda pool, bars, max_candidates=8: [candidate],
+        lambda pool, bars, max_candidates=8, **kwargs: [candidate],
     )
     monkeypatch.setattr(
         MarketScanner,
@@ -939,7 +939,7 @@ def test_scanner_defers_ict_until_first_regular_session_five_minute_bar_closes(
     candidate = SimpleNamespace(symbol="AAPL")
     monkeypatch.setattr(
         "money_mintter.core.live_bot.select_layer4_candidates",
-        lambda pool, bars, max_candidates=8: [candidate],
+        lambda pool, bars, max_candidates=8, **kwargs: [candidate],
     )
     monkeypatch.setattr(
         "money_mintter.core.live_bot.fetch_ict_market_data",
@@ -986,7 +986,7 @@ def test_scanner_resumes_ict_acquisition_at_or_after_first_five_minute_close(
     candidate = SimpleNamespace(symbol="AAPL")
     monkeypatch.setattr(
         "money_mintter.core.live_bot.select_layer4_candidates",
-        lambda pool, bars, max_candidates=8: [candidate],
+        lambda pool, bars, max_candidates=8, **kwargs: [candidate],
     )
 
     acquisition_calls = []

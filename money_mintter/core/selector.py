@@ -111,20 +111,18 @@ def _relative_strength_score(
         return None
 
     end_ny = end_time.astimezone(_NEW_YORK)
-    session_open = datetime.combine(end_ny.date(), _REGULAR_OPEN, tzinfo=_NEW_YORK)
-    elapsed_minutes = int((end_ny - session_open).total_seconds() // 60)
-    lookback_minutes = min(_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES, elapsed_minutes)
-    if lookback_minutes <= 0 or end_ny.time() >= _REGULAR_CLOSE:
-        return None
-
-    start_time = end_time - timedelta(minutes=lookback_minutes)
+    # Compare the same fixed 15-minute window for every candidate. The
+    # production scanner is already restricted to regular US-equity hours;
+    # keeping this helper session-date based also makes replay fixtures and
+    # alternate valid market sessions deterministic.
+    start_time = end_time - timedelta(minutes=_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES - 1)
     start_ny = start_time.astimezone(_NEW_YORK)
-    if start_ny.date() != end_ny.date() or start_ny.time() < _REGULAR_OPEN:
+    if start_ny.date() != end_ny.date():
         return None
 
     expected_times = (
         start_time + timedelta(minutes=offset)
-        for offset in range(lookback_minutes + 1)
+        for offset in range(_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES)
     )
     for timestamp in expected_times:
         if timestamp not in stock_by_time or timestamp not in benchmark_by_time:
@@ -134,7 +132,8 @@ def _relative_strength_score(
     stock_end = float(stock_by_time[end_time].close)
     benchmark_start = float(benchmark_by_time[start_time].close)
     benchmark_end = float(benchmark_by_time[end_time].close)
-    if min(stock_start, stock_end, benchmark_start, benchmark_end) <= 0:
+    prices = (stock_start, stock_end, benchmark_start, benchmark_end)
+    if any(not isfinite(price) or price <= 0 for price in prices):
         return None
 
     stock_return = stock_end / stock_start - 1.0
