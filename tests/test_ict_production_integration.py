@@ -1332,3 +1332,125 @@ def test_ict_oco_rejection_triggers_emergency_flatten_for_filled_quantity() -> N
     assert isinstance(client.requests[2], MarketOrderRequest)
     assert float(client.requests[2].qty) == pytest.approx(float(client.requests[0].qty))
     assert unprotected_reasons
+
+
+def test_ict_entry_cooldown_blocks_after_three_estimated_net_losses(tmp_path):
+    now = datetime.now(timezone.utc)
+    journal = OrderLifecycleJournal(tmp_path / "loss-streak.jsonl")
+    for index, closed_at in enumerate(
+        [now - timedelta(minutes=20), now - timedelta(minutes=10), now - timedelta(minutes=2)]
+    ):
+        entry_id = f"entry-{index}"
+        exit_id = f"exit-{index}"
+        client_id = f"mm-ict-loss-{index}"
+        journal.append(
+            "entry_intent",
+            client_order_id=client_id,
+            estimated_round_trip_cost_per_share_usd=0.05,
+            strategy="ict_v106",
+        )
+        journal.append(
+            "entry_order_finalized",
+            client_order_id=client_id,
+            entry_order={
+                "order_id": entry_id,
+                "client_order_id": client_id,
+                "symbol": f"LOS{index}",
+                "side": "buy",
+                "order_type": "limit",
+                "time_in_force": "ioc",
+                "status": "filled",
+                "qty": "1",
+                "filled_qty": "1",
+                "order_role": "entry",
+            },
+        )
+        journal.append(
+            "protective_order_submitted",
+            client_order_id=f"mm-ict-oco-loss-{index}",
+            entry_order={
+                "order_id": entry_id,
+                "client_order_id": client_id,
+                "symbol": f"LOS{index}",
+                "side": "buy",
+                "time_in_force": "ioc",
+                "status": "filled",
+                "qty": "1",
+                "filled_qty": "1",
+                "order_role": "entry",
+            },
+            protective_order={
+                "order_id": f"oco-{index}",
+                "client_order_id": f"mm-ict-oco-loss-{index}",
+                "time_in_force": "day",
+            },
+            child_orders=[{
+                "order_id": exit_id,
+                "symbol": f"LOS{index}",
+                "side": "sell",
+                "order_type": "stop",
+                "order_role": "stop_loss",
+                "time_in_force": "day",
+                "qty": "1",
+                "filled_qty": "1",
+            }],
+        )
+        journal.append(
+            "fill",
+            fill_id=f"entry-fill-{index}",
+            order_id=entry_id,
+            symbol=f"LOS{index}",
+            side="buy",
+            qty="1",
+            price="100",
+            transaction_time=(closed_at - timedelta(minutes=1)).isoformat(),
+        )
+        journal.append(
+            "fill",
+            fill_id=f"exit-fill-{index}",
+            order_id=exit_id,
+            symbol=f"LOS{index}",
+            side="sell",
+            qty="1",
+            price="99",
+            transaction_time=closed_at.isoformat(),
+        )
+
+    class QuoteClient:
+        def get_stock_latest_quote(self, request):
+            raise AssertionError("cooldown must reject before quote retrieval")
+
+    class Broker:
+        def submit_order(self, request):
+            raise AssertionError("cooldown must reject before broker submission")
+
+    manager = LivePortfolioManager(
+        Broker(),
+        logging.getLogger("ict_loss_streak_cooldown"),
+        stock_client=QuoteClient(),
+        order_journal=journal,
+    )
+    instruction = ICTExecutionInstruction(
+        symbol="AAPL",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_price=98.0,
+        target_price=105.0,
+        risk_pts=2.0,
+        timestamp=now,
+        timestamp_ns=1,
+        zone_type="disp_fvg",
+        score=4,
+        zone_top=101.0,
+        zone_bot=99.0,
+        reason="loss streak cooldown test",
+    )
+
+    sent = manager.submit_ict_instructions(
+        [instruction],
+        set(),
+        100_000.0,
+        Settings(max_consecutive_losses=3, loss_streak_cooldown_minutes=60),
+        execution_time_utc=now,
+    )
+    assert sent == 0

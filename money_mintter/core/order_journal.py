@@ -234,7 +234,11 @@ class OrderLifecycleJournal:
                 return 0
 
             # Preserve the journal in full whenever its state cannot be proven safe.
-            if self.has_unresolved_entry_intents() or self.unowned_legacy_close_order_ids():
+            if (
+                self.has_unresolved_entry_intents()
+                or self.has_unresolved_protection_intents()
+                or self.unowned_legacy_close_order_ids()
+            ):
                 return None
             if self.owned_position_quantities():
                 return None
@@ -291,17 +295,30 @@ class OrderLifecycleJournal:
 
     @staticmethod
     def _order_role_index(events: list[dict[str, Any]]) -> dict[str, str]:
-        """Build a stable order-role map, recovering legacy bracket-child roles.
-
-        Broker order-state snapshots may continue to report a legacy child role as
-        "unknown". Do not let that later snapshot erase a role inferred from the
-        original linked bracket structure.
-        """
+        """Map broker order IDs to entry/exit roles across legacy and IOC/OCO flows."""
         order_roles: dict[str, str] = {}
         recognized_roles = {"entry", *EXIT_ROLES}
 
+        def _store(snapshot: Any, role_hint: str | None = None) -> None:
+            if not isinstance(snapshot, dict) or not snapshot.get("order_id"):
+                return
+            order_id = str(snapshot["order_id"])
+            role = str(role_hint or snapshot.get("order_role") or "unknown").strip().lower()
+            if role not in recognized_roles:
+                role = "unknown"
+            if role == "unknown":
+                order_type = _normalized_text(snapshot.get("order_type") or snapshot.get("type"))
+                if "stop" in order_type:
+                    role = "stop_loss"
+                elif order_type == "limit":
+                    role = "take_profit"
+            previous_role = order_roles.get(order_id, "unknown")
+            if role in recognized_roles or previous_role == "unknown":
+                order_roles[order_id] = role
+
         for event in events:
             event_type = event.get("event_type")
+
             if event_type in {"entry_order_submitted", "entry_order_recovered"}:
                 parent = event.get("parent_order")
                 if not isinstance(parent, dict):
@@ -309,20 +326,31 @@ class OrderLifecycleJournal:
                 children = event.get("child_orders")
                 if not isinstance(children, list):
                     children = []
+                _store(parent, "entry")
+                for child in children:
+                    role = (
+                        str(child.get("order_role") or "unknown").strip().lower()
+                        if isinstance(child, dict)
+                        else "unknown"
+                    )
+                    if role == "unknown":
+                        role = _infer_bracket_child_role(
+                            parent, child if isinstance(child, dict) else {}
+                        )
+                    _store(child, role)
 
-                for index, snapshot in enumerate([parent, *children]):
-                    if not isinstance(snapshot, dict) or not snapshot.get("order_id"):
-                        continue
-                    order_id = str(snapshot["order_id"])
-                    role = str(snapshot.get("order_role") or "unknown").strip().lower()
-                    if role not in recognized_roles:
-                        role = "unknown"
-                    if index > 0 and role == "unknown":
-                        role = _infer_bracket_child_role(parent, snapshot)
+            elif event_type in {"entry_order_finalized", "entry_order_status_uncertain"}:
+                _store(event.get("entry_order"), "entry")
 
-                    previous_role = order_roles.get(order_id, "unknown")
-                    if role in recognized_roles or previous_role == "unknown":
-                        order_roles[order_id] = role
+            elif event_type in {"protective_order_submitted", "protective_order_status_uncertain"}:
+                # The OCO parent is a grouping order. Inventory changes belong to
+                # the two protective legs, never to the parent itself.
+                _store(event.get("entry_order"), "entry")
+                for child in event.get("child_orders") or []:
+                    _store(child)
+
+            elif event_type == "unprotected_position_emergency_flatten_submitted":
+                _store(event.get("emergency_close_order"), "emergency_cleanup")
 
             elif event_type == "order_state":
                 snapshot = event.get("order")
@@ -376,18 +404,58 @@ class OrderLifecycleJournal:
         self,
         client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
     ) -> dict[str, dict[str, Any]]:
-        """Return DAY-only broker order IDs proven to originate from Money Mintter.
+        """Return broker orders proven to belong to Money Mintter.
 
-        Entry ownership is anchored to the persisted MM client-order-ID prefix.
-        Bracket legs inherit ownership and time-in-force from their parent. Older
-        MM ICT journal records without a TIF field are DAY: the submitter has
-        always created these prefixed orders with TimeInForce.DAY.
+        Legacy entries are DAY brackets. Current ICT entries are IOC limit orders;
+        their protective OCO child legs are DAY orders. OCO grouping parents are
+        intentionally excluded from position inventory.
         """
         records: dict[str, dict[str, Any]] = {}
         excluded_client_ids: set[str] = set()
 
+        def _add(
+            snapshot: Any,
+            *,
+            role: str,
+            client_order_id: Any,
+            default_tif: str,
+            parent_order_id: str | None = None,
+        ) -> None:
+            if not isinstance(snapshot, dict) or not snapshot.get("order_id"):
+                return
+            client_id = str(snapshot.get("client_order_id") or client_order_id or "").strip()
+            if not client_id.startswith(client_order_prefix):
+                return
+            time_in_force = str(snapshot.get("time_in_force") or default_tif).strip().lower()
+            normalized_role = str(role or snapshot.get("order_role") or "unknown").strip().lower()
+            if normalized_role not in {"entry", *EXIT_ROLES, "unknown"}:
+                normalized_role = "unknown"
+            if normalized_role == "entry":
+                if time_in_force not in {"day", "ioc"}:
+                    excluded_client_ids.add(client_id)
+                    return
+            elif time_in_force != "day":
+                excluded_client_ids.add(client_id)
+                return
+
+            order_id = str(snapshot["order_id"])
+            records[order_id] = {
+                **records.get(order_id, {}),
+                **snapshot,
+                "order_id": order_id,
+                "order_role": normalized_role,
+                "time_in_force": time_in_force,
+                "client_order_id": client_id,
+                **(
+                    {"parent_order_id": str(parent_order_id)}
+                    if parent_order_id is not None
+                    else {}
+                ),
+            }
+
         for event in self.read_events():
             event_type = event.get("event_type")
+
             if event_type in {"entry_order_submitted", "entry_order_recovered"}:
                 parent = event.get("parent_order") or {}
                 client_order_id = (
@@ -400,34 +468,109 @@ class OrderLifecycleJournal:
                 ):
                     continue
 
-                # Old prefixed ICT entries came exclusively from a DAY submitter.
                 parent_tif = str(parent.get("time_in_force") or "day").strip().lower()
                 if parent_tif != "day":
                     excluded_client_ids.add(client_order_id)
                     continue
+                _add(
+                    parent,
+                    role="entry",
+                    client_order_id=client_order_id,
+                    default_tif="day",
+                )
+                for child in event.get("child_orders") or []:
+                    child_role = (
+                        str(child.get("order_role") or "unknown").strip().lower()
+                        if isinstance(child, dict)
+                        else "unknown"
+                    )
+                    if child_role == "unknown":
+                        child_role = _infer_bracket_child_role(
+                            parent, child if isinstance(child, dict) else {}
+                        )
+                    _add(
+                        child,
+                        role=child_role,
+                        client_order_id=client_order_id,
+                        default_tif=parent_tif,
+                        parent_order_id=(
+                            str(parent.get("order_id"))
+                            if parent.get("order_id") is not None
+                            else None
+                        ),
+                    )
 
-                children = event.get("child_orders") or []
-                for index, snapshot in enumerate([parent, *children]):
-                    if not isinstance(snapshot, dict) or not snapshot.get("order_id"):
-                        continue
-                    order_id = str(snapshot["order_id"])
-                    snapshot_tif = str(snapshot.get("time_in_force") or parent_tif).strip().lower()
-                    if snapshot_tif != "day":
-                        excluded_client_ids.add(client_order_id)
-                    role = "entry" if index == 0 else str(snapshot.get("order_role") or "unknown")
-                    if index > 0 and role == "unknown":
-                        # Older journals persisted raw order_type/parent linkage but
-                        # recorded take-profit legs as unknown. Recover only when both
-                        # snapshots prove a linked DAY bracket with opposing sides.
-                        role = _infer_bracket_child_role(parent, snapshot)
-                    records[order_id] = {
-                        **records.get(order_id, {}),
-                        **snapshot,
-                        "order_id": order_id,
-                        "order_role": role,
-                        "time_in_force": snapshot_tif,
-                        "client_order_id": client_order_id,
-                    }
+            elif event_type in {"entry_order_finalized", "entry_order_status_uncertain"}:
+                entry_order = event.get("entry_order") or {}
+                client_order_id = event.get("client_order_id") or (
+                    entry_order.get("client_order_id")
+                    if isinstance(entry_order, dict)
+                    else None
+                )
+                _add(
+                    entry_order,
+                    role="entry",
+                    client_order_id=client_order_id,
+                    default_tif="ioc",
+                )
+
+            elif event_type in {"protective_order_submitted", "protective_order_status_uncertain"}:
+                entry_order = event.get("entry_order") or {}
+                entry_client_id = (
+                    entry_order.get("client_order_id")
+                    if isinstance(entry_order, dict)
+                    else None
+                )
+                _add(
+                    entry_order,
+                    role="entry",
+                    client_order_id=entry_client_id,
+                    default_tif="ioc",
+                )
+
+                protective_parent = event.get("protective_order") or {}
+                protective_client_id = (
+                    protective_parent.get("client_order_id")
+                    if isinstance(protective_parent, dict)
+                    else None
+                )
+                protective_parent_id = (
+                    str(protective_parent.get("order_id"))
+                    if isinstance(protective_parent, dict)
+                    and protective_parent.get("order_id") is not None
+                    else None
+                )
+                for child in event.get("child_orders") or []:
+                    child_role = (
+                        str(child.get("order_role") or "unknown").strip().lower()
+                        if isinstance(child, dict)
+                        else "unknown"
+                    )
+                    if child_role == "unknown" and isinstance(child, dict):
+                        child_type = _normalized_text(
+                            child.get("order_type") or child.get("type")
+                        )
+                        if "stop" in child_type:
+                            child_role = "stop_loss"
+                        elif child_type == "limit":
+                            child_role = "take_profit"
+                    _add(
+                        child,
+                        role=child_role,
+                        client_order_id=protective_client_id,
+                        default_tif="day",
+                        # Reconstruct the OCO relationship from its enclosing event.
+                        # Older snapshots incorrectly referenced the entry-order ID.
+                        parent_order_id=protective_parent_id,
+                    )
+
+            elif event_type == "unprotected_position_emergency_flatten_submitted":
+                _add(
+                    event.get("emergency_close_order"),
+                    role="emergency_cleanup",
+                    client_order_id=None,
+                    default_tif="day",
+                )
 
             elif event_type == "order_state":
                 snapshot = event.get("order")
@@ -438,14 +581,13 @@ class OrderLifecycleJournal:
                     continue
                 previous = records[order_id]
                 previous_role = previous.get("order_role", "unknown")
-                reported_role = snapshot.get("order_role")
+                reported_role = str(snapshot.get("order_role") or "unknown").strip().lower()
                 time_in_force = str(
-                    snapshot.get("time_in_force")
-                    or previous.get("time_in_force")
-                    or "day"
+                    snapshot.get("time_in_force") or previous.get("time_in_force") or "day"
                 ).strip().lower()
                 client_order_id = previous.get("client_order_id") or snapshot.get("client_order_id")
-                if time_in_force != "day" and client_order_id:
+                allowed_tif = {"day", "ioc"} if previous_role == "entry" else {"day"}
+                if time_in_force not in allowed_tif and client_order_id:
                     excluded_client_ids.add(str(client_order_id))
                 records[order_id] = {
                     **previous,
@@ -453,7 +595,7 @@ class OrderLifecycleJournal:
                     "order_id": order_id,
                     "order_role": (
                         reported_role
-                        if reported_role not in (None, "", "unknown")
+                        if reported_role in {"entry", *EXIT_ROLES}
                         else previous_role
                     ),
                     "time_in_force": time_in_force,
@@ -461,8 +603,6 @@ class OrderLifecycleJournal:
                 }
 
             elif event_type in {"eod_close_order_submitted", "flatten_close_order_submitted"}:
-                # Older releases journaled account-wide close orders without an
-                # ownership marker. Never adopt those orders as MM inventory.
                 if event.get("owner") != "money_mintter":
                     continue
                 time_in_force = str(event.get("time_in_force") or "day").strip().lower()
@@ -493,7 +633,11 @@ class OrderLifecycleJournal:
             order_id: record
             for order_id, record in records.items()
             if record.get("client_order_id") not in excluded_client_ids
-            and str(record.get("time_in_force") or "day").strip().lower() == "day"
+            and (
+                str(record.get("time_in_force") or "day").strip().lower() in {"day", "ioc"}
+                if record.get("order_role") == "entry"
+                else str(record.get("time_in_force") or "day").strip().lower() == "day"
+            )
         }
 
     def unowned_legacy_close_order_ids(self) -> list[str]:
@@ -520,7 +664,7 @@ class OrderLifecycleJournal:
         self,
         client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
     ) -> bool:
-        """Return True if an MM entry intent has no persisted submission outcome."""
+        """Return True while an MM entry intent lacks a terminal broker outcome."""
         intents: set[str] = set()
         resolved: set[str] = set()
         for event in self.read_events():
@@ -537,6 +681,32 @@ class OrderLifecycleJournal:
                 "entry_submission_rejected",
                 "entry_order_submitted",
                 "entry_order_recovered",
+                "entry_order_finalized",
+                "entry_order_unfilled",
+            }:
+                resolved.add(client_order_id)
+        return bool(intents - resolved)
+
+    def has_unresolved_protection_intents(
+        self,
+        client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
+    ) -> bool:
+        """Return True while an accepted entry has unresolved OCO protection."""
+        intents: set[str] = set()
+        resolved: set[str] = set()
+        for event in self.read_events():
+            client_order_id = event.get("client_order_id")
+            if (
+                not isinstance(client_order_id, str)
+                or not client_order_id.startswith(client_order_prefix)
+            ):
+                continue
+            event_type = event.get("event_type")
+            if event_type == "protective_order_intent":
+                intents.add(client_order_id)
+            elif event_type in {
+                "protective_order_submitted",
+                "protective_order_rejected",
             }:
                 resolved.add(client_order_id)
         return bool(intents - resolved)
@@ -612,6 +782,187 @@ class OrderLifecycleJournal:
             for symbol, quantity in inventory.items()
             if abs(quantity) > tolerance
         }
+
+    def closed_trade_outcomes(self) -> list[dict[str, Any]]:
+        """Return fully closed Money Mintter trades using FIFO-matched broker fills.
+
+        Modelled round-trip costs are read from the persisted entry intent. Alpaca
+        account-level FEE activities are reported separately because they cannot
+        always be attributed to this strategy or these fills.
+        """
+        records = self.owned_order_records()
+        if not records:
+            return []
+        roles = {
+            order_id: str(record.get("order_role", "unknown"))
+            for order_id, record in records.items()
+        }
+
+        cost_model_by_client_id: dict[str, dict[str, Decimal]] = {}
+        for event in self.read_events():
+            client_id = event.get("client_order_id")
+            if event.get("event_type") != "entry_intent" or not isinstance(client_id, str):
+                continue
+            model: dict[str, Decimal] = {}
+            for field_name in (
+                "estimated_round_trip_cost_per_share_usd",
+                "estimated_commission_per_order_usd",
+                "estimated_commission_per_share_usd",
+                "estimated_exit_spread_per_share_usd",
+                "estimated_exit_slippage_per_share_usd",
+            ):
+                if event.get(field_name) is None:
+                    continue
+                value = _decimal(event.get(field_name))
+                if value.is_finite() and value >= 0:
+                    model[field_name] = value
+            if model:
+                cost_model_by_client_id[client_id] = model
+
+        fills_by_id: dict[str, dict[str, Any]] = {}
+        for event in self.read_events():
+            if event.get("event_type") != "fill":
+                continue
+            fill_id = str(event.get("fill_id") or "").strip()
+            order_id = str(event.get("order_id") or "")
+            if fill_id and order_id in records:
+                fills_by_id[fill_id] = event
+
+        fills: list[tuple[datetime, dict[str, Any], str]] = []
+        for event in fills_by_id.values():
+            fill_time = self._event_time(event)
+            order_id = str(event.get("order_id") or "")
+            role = roles.get(order_id, "unknown")
+            if fill_time is None or role == "unknown":
+                # Do not derive a streak from incomplete or ambiguous MM fills.
+                return []
+            if role in {"entry", *EXIT_ROLES}:
+                fills.append((fill_time, event, role))
+        fills.sort(key=lambda item: item[0])
+
+        inventory: dict[str, list[dict[str, Any]]] = {}
+        trades: dict[str, dict[str, Any]] = {}
+        outcomes: list[dict[str, Any]] = []
+        tolerance = Decimal("0.00000001")
+
+        for fill_time, event, role in fills:
+            order_id = str(event.get("order_id") or "")
+            symbol = str(
+                event.get("symbol") or records[order_id].get("symbol") or ""
+            ).strip().upper()
+            side = str(event.get("side") or "").strip().lower()
+            quantity = abs(_decimal(event.get("qty")))
+            price = _decimal(event.get("price"))
+            side_sign = TRADE_ACTIVITY_SIDE_SIGNS.get(side)
+            if (
+                not symbol
+                or side_sign is None
+                or not quantity.is_finite()
+                or quantity <= 0
+                or not price.is_finite()
+                or price <= 0
+            ):
+                return []
+
+            if role == "entry":
+                client_id = str(records[order_id].get("client_order_id") or "")
+                trade = trades.setdefault(
+                    order_id,
+                    {
+                        "entry_order_id": order_id,
+                        "symbol": symbol,
+                        "side": "long" if side_sign > 0 else "short",
+                        "opened_quantity": Decimal("0"),
+                        "remaining_quantity": Decimal("0"),
+                        "realized_gross_pnl_usd": Decimal("0"),
+                        "closed_at": None,
+                        "estimated_cost_model": cost_model_by_client_id.get(client_id),
+                    },
+                )
+                if trade["symbol"] != symbol or (trade["side"] == "long") != (side_sign > 0):
+                    return []
+                trade["opened_quantity"] += quantity
+                trade["remaining_quantity"] += quantity
+                inventory.setdefault(symbol, []).append(
+                    {
+                        "signed_quantity": quantity * side_sign,
+                        "entry_price": price,
+                        "trade": trade,
+                    }
+                )
+                continue
+
+            remaining = quantity
+            lots = inventory.setdefault(symbol, [])
+            while remaining > tolerance:
+                matching_index = next(
+                    (
+                        index for index, lot in enumerate(lots)
+                        if lot["signed_quantity"] * side_sign < 0
+                    ),
+                    None,
+                )
+                if matching_index is None:
+                    return []
+                lot = lots[matching_index]
+                matched = min(remaining, abs(lot["signed_quantity"]))
+                trade = lot["trade"]
+                if lot["signed_quantity"] > 0:
+                    trade_pnl = (price - lot["entry_price"]) * matched
+                else:
+                    trade_pnl = (lot["entry_price"] - price) * matched
+                trade["realized_gross_pnl_usd"] += trade_pnl
+                trade["remaining_quantity"] -= matched
+                trade["closed_at"] = fill_time
+                lot["signed_quantity"] += (
+                    -matched if lot["signed_quantity"] > 0 else matched
+                )
+                remaining -= matched
+                if abs(lot["signed_quantity"]) <= tolerance:
+                    lots.pop(matching_index)
+
+                if trade["remaining_quantity"] <= tolerance:
+                    cost_model = trade["estimated_cost_model"] or {}
+                    has_component_model = (
+                        "estimated_commission_per_order_usd" in cost_model
+                        and "estimated_commission_per_share_usd" in cost_model
+                        and "estimated_exit_spread_per_share_usd" in cost_model
+                        and "estimated_exit_slippage_per_share_usd" in cost_model
+                    )
+                    cost_per_share = cost_model.get("estimated_round_trip_cost_per_share_usd")
+                    cost_available = has_component_model or cost_per_share is not None
+                    if has_component_model:
+                        commission = Decimal("2") * max(
+                            cost_model["estimated_commission_per_order_usd"],
+                            cost_model["estimated_commission_per_share_usd"] * trade["opened_quantity"],
+                        )
+                        exit_costs = trade["opened_quantity"] * (
+                            cost_model["estimated_exit_spread_per_share_usd"]
+                            + cost_model["estimated_exit_slippage_per_share_usd"]
+                        )
+                        estimated_cost = commission + exit_costs
+                    elif cost_per_share is not None:
+                        estimated_cost = cost_per_share * trade["opened_quantity"]
+                    else:
+                        estimated_cost = Decimal("0")
+                    gross = trade["realized_gross_pnl_usd"]
+                    outcomes.append(
+                        {
+                            "entry_order_id": trade["entry_order_id"],
+                            "symbol": trade["symbol"],
+                            "side": trade["side"],
+                            "quantity": float(trade["opened_quantity"]),
+                            "closed_at": trade["closed_at"],
+                            "realized_gross_pnl_usd": round(float(gross), 4),
+                            "estimated_round_trip_cost_usd": round(float(estimated_cost), 4),
+                            "estimated_net_pnl_usd": round(float(gross - estimated_cost), 4),
+                            "estimated_cost_available": cost_available,
+                        }
+                    )
+                    trades.pop(str(lot["trade"]["entry_order_id"]), None)
+
+        outcomes.sort(key=lambda item: item["closed_at"])
+        return outcomes
 
     def classify_exit(self, symbol: str) -> str:
         """Classify the most recent exit only when it follows the latest known entry."""

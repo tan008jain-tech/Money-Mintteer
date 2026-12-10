@@ -184,6 +184,12 @@ class Settings:
     max_consecutive_errors: int = field(
         default_factory=lambda: _env_int("MAX_CONSECUTIVE_ERRORS", 5)
     )
+    max_consecutive_losses: int = field(
+        default_factory=lambda: _env_int("MAX_CONSECUTIVE_LOSSES", 3)
+    )
+    loss_streak_cooldown_minutes: int = field(
+        default_factory=lambda: _env_int("LOSS_STREAK_COOLDOWN_MINUTES", 60)
+    )
     flatten_minutes_before_close: int = field(
         default_factory=lambda: _env_int("FLATTEN_MINUTES_BEFORE_CLOSE", 5)
     )
@@ -238,6 +244,12 @@ class Settings:
             raise ValueError("max daily loss percentage must be in (0, 1]")
         if self.max_consecutive_errors <= 0:
             raise ValueError("max consecutive errors must be positive")
+        if self.max_consecutive_losses <= 0:
+            raise ValueError("MAX_CONSECUTIVE_LOSSES must be positive")
+        if self.loss_streak_cooldown_minutes < 0:
+            raise ValueError("LOSS_STREAK_COOLDOWN_MINUTES must be >= 0")
+        if self.paper_slippage_bps < 0 or self.paper_commission_bps < 0:
+            raise ValueError("paper slippage/commission basis points must be >= 0")
         if self.initial_capital <= 0:
             raise ValueError("initial capital must be positive")
         if self.min_latest_close < 0:

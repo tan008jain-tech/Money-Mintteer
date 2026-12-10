@@ -1324,3 +1324,179 @@ def test_legacy_open_bito_position_recovers_unknown_take_profit_without_false_ex
     assert journal.owned_position_quantities() == {"BITO": Decimal("9")}
     assert journal.classify_exit("BITO") == "external_or_unattributed"
 
+
+
+def test_ioc_entry_and_oco_children_are_owned_and_reconcile_trade_pnl(tmp_path):
+    journal = OrderLifecycleJournal(tmp_path / "ioc-oco-lifecycle.jsonl")
+    start = datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)
+    entry = {
+        "order_id": "ioc-entry",
+        "client_order_id": "mm-ict-entry-1",
+        "symbol": "AAPL",
+        "side": "buy",
+        "order_type": "limit",
+        "order_class": "simple",
+        "status": "filled",
+        "time_in_force": "ioc",
+        "qty": "2",
+        "filled_qty": "2",
+        "filled_avg_price": "100.00",
+        "order_role": "entry",
+    }
+    journal.append(
+        "entry_intent",
+        client_order_id="mm-ict-entry-1",
+        symbol="AAPL",
+        estimated_round_trip_cost_per_share_usd=0.50,
+        strategy="ict_v106",
+    )
+    journal.append(
+        "entry_order_finalized",
+        client_order_id="mm-ict-entry-1",
+        symbol="AAPL",
+        entry_order=entry,
+        status="filled",
+        filled_qty="2",
+        terminal=True,
+    )
+    journal.append(
+        "protective_order_intent",
+        client_order_id="mm-ict-oco-1",
+        symbol="AAPL",
+        entry_order_id="ioc-entry",
+        requested_qty=2,
+    )
+    journal.append(
+        "protective_order_submitted",
+        client_order_id="mm-ict-oco-1",
+        symbol="AAPL",
+        entry_order_id="ioc-entry",
+        entry_order=entry,
+        protective_order={
+            "order_id": "oco-parent",
+            "client_order_id": "mm-ict-oco-1",
+            "order_class": "oco",
+            "time_in_force": "day",
+            "status": "new",
+        },
+        child_orders=[
+            {
+                "order_id": "oco-tp",
+                "symbol": "AAPL",
+                "side": "sell",
+                "order_type": "limit",
+                "order_class": "oco",
+                "order_role": "take_profit",
+                "time_in_force": "day",
+                "qty": "2",
+                "filled_qty": "2",
+            },
+            {
+                "order_id": "oco-sl",
+                "symbol": "AAPL",
+                "side": "sell",
+                "order_type": "stop",
+                "order_class": "oco",
+                "order_role": "stop_loss",
+                "time_in_force": "day",
+                "qty": "2",
+                "filled_qty": "0",
+            },
+        ],
+    )
+    journal.append(
+        "fill",
+        **_fill("ioc-fill", "ioc-entry", "AAPL", "buy", 2, 100, start),
+    )
+    journal.append(
+        "fill",
+        **_fill("tp-fill", "oco-tp", "AAPL", "sell", 2, 105, start + timedelta(minutes=5)),
+    )
+
+    records = journal.owned_order_records()
+    assert set(records) == {"ioc-entry", "oco-tp", "oco-sl"}
+    assert records["ioc-entry"]["time_in_force"] == "ioc"
+    assert records["oco-tp"]["order_role"] == "take_profit"
+    assert records["oco-sl"]["order_role"] == "stop_loss"
+    assert records["oco-tp"]["parent_order_id"] == "oco-parent"
+    assert journal.owned_position_quantities() == {}
+    assert not journal.has_unresolved_entry_intents()
+    assert not journal.has_unresolved_protection_intents()
+
+    outcomes = journal.closed_trade_outcomes()
+    assert len(outcomes) == 1
+    assert outcomes[0]["realized_gross_pnl_usd"] == 10.0
+    assert outcomes[0]["estimated_round_trip_cost_usd"] == 1.0
+    assert outcomes[0]["estimated_net_pnl_usd"] == 9.0
+    assert outcomes[0]["estimated_cost_available"] is True
+
+
+def test_unfilled_ioc_resolves_entry_intent_but_pending_oco_stays_unresolved(tmp_path):
+    journal = OrderLifecycleJournal(tmp_path / "intent-state.jsonl")
+    journal.append("entry_intent", client_order_id="mm-ict-unfilled")
+    journal.append(
+        "entry_order_unfilled",
+        client_order_id="mm-ict-unfilled",
+        symbol="AAPL",
+        status="canceled",
+        requested_qty=1,
+    )
+    journal.append(
+        "protective_order_intent",
+        client_order_id="mm-ict-oco-pending",
+        symbol="AAPL",
+        entry_order_id="entry-id",
+    )
+
+    assert not journal.has_unresolved_entry_intents()
+    assert journal.has_unresolved_protection_intents()
+
+
+def test_emergency_cleanup_order_is_owned_exit_and_closes_inventory(tmp_path):
+    journal = OrderLifecycleJournal(tmp_path / "emergency-cleanup.jsonl")
+    now = datetime(2026, 12, 1, 14, 0, tzinfo=timezone.utc)
+    entry = {
+        "order_id": "entry-id",
+        "client_order_id": "mm-ict-emergency-test-entry",
+        "symbol": "AAPL",
+        "side": "buy",
+        "order_type": "limit",
+        "status": "filled",
+        "time_in_force": "ioc",
+        "qty": "1",
+        "filled_qty": "1",
+        "order_role": "entry",
+    }
+    journal.append(
+        "entry_order_finalized",
+        client_order_id="mm-ict-emergency-test-entry",
+        entry_order=entry,
+        status="filled",
+    )
+    journal.append(
+        "unprotected_position_emergency_flatten_submitted",
+        symbol="AAPL",
+        emergency_close_order={
+            "order_id": "emergency-exit",
+            "client_order_id": "mm-ict-emergency-123",
+            "symbol": "AAPL",
+            "side": "sell",
+            "order_type": "market",
+            "status": "filled",
+            "time_in_force": "day",
+            "qty": "1",
+            "filled_qty": "1",
+            "order_role": "emergency_cleanup",
+        },
+    )
+    journal.append("fill", **_fill("em-entry", "entry-id", "AAPL", "buy", 1, 100, now))
+    journal.append(
+        "fill",
+        **_fill("em-exit", "emergency-exit", "AAPL", "sell", 1, 99, now + timedelta(seconds=2)),
+    )
+
+    records = journal.owned_order_records()
+    assert records["emergency-exit"]["order_role"] == "emergency_cleanup"
+    assert journal.owned_position_quantities() == {}
+    assert journal.classify_exit("AAPL") == "emergency_cleanup"
+    assert journal.closed_trade_outcomes()[0]["realized_gross_pnl_usd"] == -1.0

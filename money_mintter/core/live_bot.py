@@ -1085,19 +1085,21 @@ class LivePortfolioManager:
         self.order_journal_healthy = True
 
         resolved_client_ids = set()
+        resolved_protection_ids = set()
         for event in events:
             event_type = event.get("event_type")
-            if event_type == "entry_submission_rejected":
-                client_id = event.get("client_order_id")
-                if client_id:
-                    resolved_client_ids.add(str(client_id))
+            client_id = event.get("client_order_id")
+            if event_type in {
+                "entry_submission_rejected", "entry_order_finalized", "entry_order_unfilled"
+            } and client_id:
+                resolved_client_ids.add(str(client_id))
             elif event_type in {"entry_order_submitted", "entry_order_recovered"}:
                 parent = event.get("parent_order") or {}
                 children = event.get("child_orders") or []
-                if parent.get("order_id") and len(children) >= 2:
-                    client_id = event.get("client_order_id")
-                    if client_id:
-                        resolved_client_ids.add(str(client_id))
+                if parent.get("order_id") and len(children) >= 2 and client_id:
+                    resolved_client_ids.add(str(client_id))
+            elif event_type in {"protective_order_submitted", "protective_order_rejected"} and client_id:
+                resolved_protection_ids.add(str(client_id))
 
         # Recover requests whose submit response was ambiguous, using the stable
         # client_order_id written before the broker request was sent.
@@ -1138,25 +1140,80 @@ class LivePortfolioManager:
                         snapshot_order(leg, parent_order_id=parent_id)
                         for leg in (_value_for_journal(recovered_order, "legs") or [])
                     ]
-                    if len(children) < 2:
-                        self.logger.warning(
-                            f"[Order Journal] Bracket legs remain unverified for "
-                            f"client_order_id={client_id}; retaining unresolved recovery state."
+                    tif_value = _value_for_journal(recovered, "time_in_force")
+                    tif_text = str(getattr(tif_value, "value", tif_value) or "").strip().lower()
+                    class_value = _value_for_journal(recovered, "order_class")
+                    class_text = str(getattr(class_value, "value", class_value) or "").strip().lower()
+                    is_ioc_entry = (
+                        tif_text == "ioc"
+                        or (
+                            str(event.get("strategy") or "").strip().lower() == "ict_v106"
+                            and class_text in {"", "simple"}
                         )
-                        continue
-                    journal.append(
-                        "entry_order_recovered",
-                        client_order_id=client_id,
-                        symbol=event.get("symbol"),
-                        parent_order=parent,
-                        child_orders=children,
-                        recovered=True,
                     )
-                    self.logger.warning(
-                        f"[Order Journal] Recovered ambiguous broker submission "
-                        f"client_order_id={client_id} order_id={parent_id}"
-                    )
-                    resolved_client_ids.add(client_id)
+                    if is_ioc_entry:
+                        raw_status = _value_for_journal(recovered, "status")
+                        status_text = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+                        terminal_statuses = {"filled", "canceled", "cancelled", "expired", "rejected", "done_for_day"}
+                        recovery_event = (
+                            "entry_order_finalized"
+                            if status_text in terminal_statuses
+                            else "entry_order_status_uncertain"
+                        )
+                        current_events = journal.read_events()
+                        latest_for_client = next(
+                            (
+                                item for item in reversed(current_events)
+                                if item.get("client_order_id") == client_id
+                                and item.get("event_type") in {
+                                    "entry_order_finalized", "entry_order_status_uncertain"
+                                }
+                            ),
+                            None,
+                        )
+                        previous_snapshot = (
+                            latest_for_client.get("entry_order")
+                            if isinstance(latest_for_client, dict)
+                            else None
+                        )
+                        if (
+                            latest_for_client is None
+                            or previous_snapshot != parent
+                            or latest_for_client.get("event_type") != recovery_event
+                        ):
+                            journal.append(
+                                recovery_event,
+                                client_order_id=client_id,
+                                symbol=event.get("symbol"),
+                                entry_order=parent,
+                                status=status_text,
+                                filled_qty=_value_for_journal(recovered, "filled_qty"),
+                                filled_avg_price=_value_for_journal(recovered, "filled_avg_price"),
+                                terminal=status_text in terminal_statuses,
+                                recovered=True,
+                            )
+                        if recovery_event == "entry_order_finalized":
+                            resolved_client_ids.add(client_id)
+                    else:
+                        if len(children) < 2:
+                            self.logger.warning(
+                                f"[Order Journal] Bracket legs remain unverified for "
+                                f"client_order_id={client_id}; retaining unresolved recovery state."
+                            )
+                            continue
+                        journal.append(
+                            "entry_order_recovered",
+                            client_order_id=client_id,
+                            symbol=event.get("symbol"),
+                            parent_order=parent,
+                            child_orders=children,
+                            recovered=True,
+                        )
+                        self.logger.warning(
+                            f"[Order Journal] Recovered ambiguous broker submission "
+                            f"client_order_id={client_id} order_id={parent_id}"
+                        )
+                        resolved_client_ids.add(client_id)
                 except Exception as exc:
                     status_code = getattr(exc, "status_code", None)
                     if status_code == 404:
@@ -1170,6 +1227,98 @@ class LivePortfolioManager:
                         self.logger.warning(
                             f"[Order Journal] Could not reconcile client_order_id={client_id}: {exc}"
                         )
+
+        # Recover OCO orders whose submit acknowledgement or nested legs were
+        # ambiguous. The stable client_order_id was fsynced before submission.
+        try:
+            events = journal.read_events()
+        except Exception as exc:
+            self.order_journal_healthy = False
+            self.last_order_journal_reconciliation_error = exc
+            self.logger.critical(f"[Order Journal] Journal read failed during reconciliation: {exc}")
+            return False
+
+        latest_entry_by_order_id = {}
+        for item in events:
+            if item.get("event_type") in {
+                "entry_order_finalized", "entry_order_status_uncertain"
+            }:
+                entry_snapshot = item.get("entry_order") or {}
+                if entry_snapshot.get("order_id"):
+                    latest_entry_by_order_id[str(entry_snapshot["order_id"])] = entry_snapshot
+
+        for event in events:
+            if event.get("event_type") != "protective_order_intent":
+                continue
+            protection_client_id = str(event.get("client_order_id") or "")
+            if not protection_client_id or protection_client_id in resolved_protection_ids:
+                continue
+            try:
+                if not callable(lookup_by_client_id):
+                    continue
+                recovered_protection = lookup_by_client_id(protection_client_id)
+                protection_parent = snapshot_order(
+                    recovered_protection,
+                    role_hint="unknown",
+                    client_order_id=protection_client_id,
+                )
+                protection_id = protection_parent.get("order_id")
+                nested_protection = recovered_protection
+                get_nested = getattr(self.trading_client, "get_order_by_id", None)
+                if protection_id and callable(get_nested):
+                    try:
+                        nested_protection = get_nested(
+                            protection_id, GetOrderByIdRequest(nested=True)
+                        )
+                    except TypeError:
+                        nested_protection = get_nested(protection_id)
+                protection_legs = _value_for_journal(nested_protection, "legs") or []
+                protection_class = _value_for_journal(nested_protection, "order_class")
+                protection_class_text = str(
+                    getattr(protection_class, "value", protection_class) or ""
+                ).strip().lower()
+                if protection_class_text != "oco" or len(protection_legs) < 2:
+                    self.logger.warning(
+                        f"[Order Journal] OCO remains unverified for "
+                        f"client_order_id={protection_client_id}; new entries remain blocked."
+                    )
+                    continue
+                entry_order_id = str(event.get("entry_order_id") or "")
+                entry_snapshot = (
+                    latest_entry_by_order_id.get(entry_order_id)
+                    or event.get("entry_order")
+                    or {}
+                )
+                child_snapshots = [
+                    snapshot_order(leg, parent_order_id=protection_id)
+                    for leg in protection_legs
+                ]
+                journal.append(
+                    "protective_order_submitted",
+                    client_order_id=protection_client_id,
+                    symbol=event.get("symbol"),
+                    entry_order_id=entry_order_id,
+                    entry_order=entry_snapshot,
+                    protective_order=snapshot_order(
+                        nested_protection,
+                        role_hint="unknown",
+                        client_order_id=protection_client_id,
+                    ),
+                    child_orders=child_snapshots,
+                    filled_qty=event.get("requested_qty"),
+                    recovered=True,
+                )
+                resolved_protection_ids.add(protection_client_id)
+            except Exception as exc:
+                if getattr(exc, "status_code", None) == 404:
+                    continue
+                self.last_order_journal_reconciliation_error = exc
+                if is_connectivity_error(exc):
+                    self.order_journal_healthy = False
+                self.logger.warning(
+                    f"[Order Journal] Could not recover OCO "
+                    f"client_order_id={protection_client_id}: {exc}"
+                )
 
         try:
             events = journal.read_events()
@@ -1189,6 +1338,27 @@ class LivePortfolioManager:
                 for snapshot in snapshots:
                     if isinstance(snapshot, dict) and snapshot.get("order_id"):
                         orders[str(snapshot["order_id"])] = snapshot
+            elif event_type in {"entry_order_finalized", "entry_order_status_uncertain"}:
+                snapshot = event.get("entry_order")
+                if isinstance(snapshot, dict) and snapshot.get("order_id"):
+                    orders[str(snapshot["order_id"])] = snapshot
+            elif event_type in {"protective_order_submitted", "protective_order_status_uncertain"}:
+                entry_snapshot = event.get("entry_order")
+                if isinstance(entry_snapshot, dict) and entry_snapshot.get("order_id"):
+                    orders[str(entry_snapshot["order_id"])] = entry_snapshot
+                protective_snapshot = event.get("protective_order")
+                if isinstance(protective_snapshot, dict) and protective_snapshot.get("order_id"):
+                    orders[str(protective_snapshot["order_id"])] = {
+                        **protective_snapshot,
+                        "order_role": "unknown",
+                    }
+                for child in event.get("child_orders") or []:
+                    if isinstance(child, dict) and child.get("order_id"):
+                        orders[str(child["order_id"])] = child
+            elif event_type == "unprotected_position_emergency_flatten_submitted":
+                snapshot = event.get("emergency_close_order")
+                if isinstance(snapshot, dict) and snapshot.get("order_id"):
+                    orders[str(snapshot["order_id"])] = snapshot
             elif event_type == "order_state":
                 snapshot = event.get("order")
                 if isinstance(snapshot, dict) and snapshot.get("order_id"):
@@ -1218,7 +1388,13 @@ class LivePortfolioManager:
         get_order_by_id = getattr(self.trading_client, "get_order_by_id", None)
         if not callable(get_order_by_id):
             self.logger.warning("[Order Journal] Broker client does not expose get_order_by_id; lifecycle polling skipped.")
-            return True
+            if journal.has_unresolved_entry_intents() or journal.has_unresolved_protection_intents():
+                self.order_journal_healthy = False
+                self.logger.critical(
+                    "[Order Journal] Unresolved broker intents cannot be verified without order lookup; "
+                    "new entries remain disabled."
+                )
+            return self.order_journal_healthy
 
         for order_id, previous in orders.items():
             previous_status = str(previous.get("status", "")).lower()
@@ -1244,6 +1420,39 @@ class LivePortfolioManager:
                             current[key] = previous[key]
                 if current != previous:
                     journal.append("order_state", order=current)
+                if (
+                    str(previous.get("order_role") or "").strip().lower() == "entry"
+                    and previous.get("client_order_id")
+                ):
+                    raw_status = _value_for_journal(broker_order, "status")
+                    current_status = str(
+                        getattr(raw_status, "value", raw_status) or ""
+                    ).strip().lower()
+                    terminal_entry_statuses = {
+                        "filled", "canceled", "cancelled", "expired", "rejected", "done_for_day"
+                    }
+                    if current_status in terminal_entry_statuses:
+                        latest_events = journal.read_events()
+                        client_id = str(previous["client_order_id"])
+                        already_finalized = any(
+                            item.get("event_type") in {
+                                "entry_order_finalized", "entry_order_unfilled"
+                            }
+                            and item.get("client_order_id") == client_id
+                            for item in latest_events
+                        )
+                        if not already_finalized:
+                            journal.append(
+                                "entry_order_finalized",
+                                client_order_id=client_id,
+                                symbol=current.get("symbol"),
+                                entry_order=current,
+                                status=current_status,
+                                filled_qty=_value_for_journal(broker_order, "filled_qty"),
+                                filled_avg_price=_value_for_journal(broker_order, "filled_avg_price"),
+                                terminal=True,
+                                recovered=True,
+                            )
                 filled_qty = float(_value_for_journal(broker_order, "filled_qty") or 0.0)
                 if filled_qty <= observed_filled + 1e-9:
                     continue
@@ -1303,6 +1512,12 @@ class LivePortfolioManager:
                     "new entries are disabled until journal reconciliation succeeds."
                 )
 
+        if journal.has_unresolved_entry_intents() or journal.has_unresolved_protection_intents():
+            self.order_journal_healthy = False
+            self.logger.critical(
+                "[Order Journal] Unresolved entry/protection intent remains after broker reconciliation; "
+                "new entries stay disabled."
+            )
         return self.order_journal_healthy
 
     def reconcile_fee_activities(
@@ -1712,6 +1927,39 @@ class LivePortfolioManager:
             self.logger.warning("[Execution] New entries disabled: account equity is not positive.")
             return 0
 
+        journal = getattr(self, "order_journal", None)
+        if journal is not None and settings.loss_streak_cooldown_minutes > 0:
+            try:
+                outcomes = journal.closed_trade_outcomes()
+            except Exception as exc:
+                self.order_journal_healthy = False
+                self.logger.critical(
+                    f"[Risk] Could not derive the closed-trade loss streak from the lifecycle journal: {exc}. "
+                    "New entries are disabled."
+                )
+                return 0
+            streak_size = settings.max_consecutive_losses
+            recent = outcomes[-streak_size:]
+            if len(recent) >= streak_size:
+                def _is_loss(outcome: dict[str, Any]) -> bool:
+                    if outcome.get("estimated_cost_available"):
+                        return float(outcome["estimated_net_pnl_usd"]) < 0
+                    return float(outcome["realized_gross_pnl_usd"]) <= 0
+
+                if all(_is_loss(outcome) for outcome in recent):
+                    last_close = recent[-1]["closed_at"]
+                    cooldown_until = last_close + timedelta(
+                        minutes=settings.loss_streak_cooldown_minutes
+                    )
+                    remaining_seconds = (cooldown_until - execution_now).total_seconds()
+                    if remaining_seconds > 0:
+                        self.logger.critical(
+                            f"[Risk] {streak_size} consecutive closed Money Mintter losses; "
+                            f"entry cooldown active for {remaining_seconds / 60.0:.1f} more minutes "
+                            f"(until {cooldown_until.isoformat()})."
+                        )
+                        return 0
+
         occupied_symbols = {normalize_symbol(symbol) for symbol in locked_symbols}
         if locked_normalized is not None:
             occupied_symbols.update(normalize_symbol(symbol) for symbol in locked_normalized)
@@ -1941,19 +2189,21 @@ class LivePortfolioManager:
             client_order_id: str | None = None
             try:
                 if side_val is Side.BUY:
+                    stop_slippage_buffer = max(curr_price, sl_price) * settings.paper_slippage_bps / 10_000.0
                     decision_obj = risk_engine.size_long(
                         available_capital=account_equity,
                         entry=curr_price,
-                        stop=sl_price,
+                        stop=sl_price - stop_slippage_buffer,
                         open_risk=open_risk,
                         active_candidates_count=5,
                         market_open=True,
                     )
                 else:
+                    stop_slippage_buffer = max(curr_price, sl_price) * settings.paper_slippage_bps / 10_000.0
                     decision_obj = risk_engine.size_short(
                         available_capital=account_equity,
                         entry=curr_price,
-                        stop=sl_price,
+                        stop=sl_price + stop_slippage_buffer,
                         open_risk=open_risk,
                         active_candidates_count=5,
                         market_open=True,
@@ -1979,15 +2229,24 @@ class LivePortfolioManager:
                     settings.commission_per_order_usd,
                     settings.commission_per_share_usd * qty,
                 )
+                expected_exit_spread_per_share = max(0.0, quote_ask - quote_bid) / 2.0
+                expected_exit_slippage_per_share = (
+                    max(tp_price, sl_price) * settings.paper_slippage_bps / 10_000.0
+                )
+                expected_round_trip_cost = round_trip_commission + qty * (
+                    expected_exit_spread_per_share + expected_exit_slippage_per_share
+                )
                 minimum_gross_profit = (
-                    settings.min_gross_to_cost_multiple * round_trip_commission
+                    settings.min_gross_to_cost_multiple * expected_round_trip_cost
                 )
                 if gross_target_profit < minimum_gross_profit:
                     self.logger.info(
                         f"Skipping {sym}: expected gross target profit "
                         f"${gross_target_profit:.2f} below "
-                        f"{settings.min_gross_to_cost_multiple:.2f}x round-trip "
-                        f"commission ${round_trip_commission:.2f}; "
+                        f"{settings.min_gross_to_cost_multiple:.2f}x estimated round-trip cost "
+                        f"${expected_round_trip_cost:.2f} (commission=${round_trip_commission:.2f}, "
+                        f"exit_spread=${qty * expected_exit_spread_per_share:.2f}, "
+                        f"exit_slippage=${qty * expected_exit_slippage_per_share:.2f}); "
                         "candidate slot remains available for the next symbol. "
                         "[REJECTED_EXECUTION_COST_GATE]"
                     )
@@ -1996,7 +2255,10 @@ class LivePortfolioManager:
                 self.logger.info(
                     f"[Execution Cost Gate] {sym} qty={qty} "
                     f"gross_target_profit=${gross_target_profit:.2f} "
-                    f"round_trip_commission=${round_trip_commission:.2f} "
+                    f"estimated_round_trip_cost=${expected_round_trip_cost:.2f} "
+                    f"(commission=${round_trip_commission:.2f}, "
+                    f"exit_spread=${qty * expected_exit_spread_per_share:.2f}, "
+                    f"exit_slippage=${qty * expected_exit_slippage_per_share:.2f}) "
                     f"required_multiple={settings.min_gross_to_cost_multiple:.2f}"
                 )
 
@@ -2015,6 +2277,18 @@ class LivePortfolioManager:
                             signal_timestamp_ns=inst.timestamp_ns,
                             signal_entry_price=signal_entry_price,
                             executable_reference_price=curr_price,
+                            estimated_round_trip_cost_per_share_usd=(
+                                expected_round_trip_cost / max(float(qty), 1.0)
+                            ),
+                            estimated_commission_per_order_usd=settings.commission_per_order_usd,
+                            estimated_commission_per_share_usd=settings.commission_per_share_usd,
+                            estimated_exit_spread_per_share_usd=expected_exit_spread_per_share,
+                            estimated_exit_slippage_per_share_usd=expected_exit_slippage_per_share,
+                            estimated_cost_model={
+                                "entry_spread_double_counted": False,
+                                "exit_spread_basis": "half_current_nbbo_spread",
+                                "exit_slippage_bps": settings.paper_slippage_bps,
+                            },
                             stop_price=sl_price,
                             target_price=tp_price,
                             target_source=getattr(inst, "target_source", ""),
@@ -2274,11 +2548,23 @@ class LivePortfolioManager:
                         settings.commission_per_order_usd,
                         settings.commission_per_share_usd * filled_quantity,
                     )
+                    actual_exit_spread_cost = (
+                        filled_quantity * max(0.0, quote_ask - quote_bid) / 2.0
+                    )
+                    actual_exit_slippage_cost = (
+                        filled_quantity * max(tp_price, sl_price)
+                        * settings.paper_slippage_bps / 10_000.0
+                    )
+                    actual_round_trip_cost = (
+                        actual_round_trip_commission
+                        + actual_exit_spread_cost
+                        + actual_exit_slippage_cost
+                    )
                     actual_gross_reward = filled_quantity * reward_per_share if geometry_valid else 0.0
                     cost_gate_passed = (
                         settings.min_gross_to_cost_multiple <= 0
                         or actual_gross_reward
-                        >= actual_round_trip_commission * settings.min_gross_to_cost_multiple
+                        >= actual_round_trip_cost * settings.min_gross_to_cost_multiple
                     )
 
                     invalid_fill_reason = None
@@ -2297,7 +2583,10 @@ class LivePortfolioManager:
                         invalid_fill_reason = (
                             f"actual partial-fill net reward failed cost gate: "
                             f"gross={actual_gross_reward:.4f}, "
-                            f"estimated_round_trip_cost={actual_round_trip_commission:.4f}"
+                            f"estimated_round_trip_cost={actual_round_trip_cost:.4f} "
+                            f"(commission={actual_round_trip_commission:.4f}, "
+                            f"exit_spread={actual_exit_spread_cost:.4f}, "
+                            f"exit_slippage={actual_exit_slippage_cost:.4f})"
                         )
 
                     if invalid_fill_reason is not None:
@@ -2330,7 +2619,24 @@ class LivePortfolioManager:
                         )
                         protection_order = None
                         protection_error = None
+                        protection_intent_persisted = self.order_journal is None
                         try:
+                            if self.order_journal is not None:
+                                self.order_journal.append(
+                                    "protective_order_intent",
+                                    client_order_id=oco_client_order_id,
+                                    symbol=sym,
+                                    entry_order_id=entry_order_id,
+                                    entry_order=snapshot_order(
+                                        final_entry_order,
+                                        role_hint="entry",
+                                        client_order_id=client_order_id,
+                                    ),
+                                    requested_qty=filled_quantity,
+                                    take_profit_price=round(tp_price, 2),
+                                    stop_loss_price=round(sl_price, 2),
+                                )
+                                protection_intent_persisted = True
                             protection_order = self.trading_client.submit_order(oco_request)
                             protection_order_id = getattr(protection_order, "id", None)
                             protection_class = getattr(protection_order, "order_class", None)
@@ -2371,6 +2677,12 @@ class LivePortfolioManager:
                                 f"[Protection] OCO submission/verification failed for {sym}: "
                                 f"{protection_exception}"
                             )
+                            if not protection_intent_persisted:
+                                intent_error_reason = (
+                                    f"Could not persist OCO intent before protection submission: "
+                                    f"{protection_exception}"
+                                )
+                                _emergency_flatten_filled(filled_quantity, intent_error_reason)
 
                         if protection_verified:
                             self.logger.info(
@@ -2390,11 +2702,12 @@ class LivePortfolioManager:
                                     client_order_id=oco_client_order_id,
                                 )
                                 protection_child_snapshots = [
-                                    snapshot_order(leg, parent_order_id=entry_order_id)
+                                    snapshot_order(leg, parent_order_id=protection_order_id)
                                     for leg in protection_legs
                                 ]
                                 self.order_journal.append(
                                     "protective_order_submitted",
+                                    client_order_id=oco_client_order_id,
                                     symbol=sym,
                                     entry_order_id=entry_order_id,
                                     entry_order=entry_snapshot,
@@ -2429,10 +2742,65 @@ class LivePortfolioManager:
                                 f"entry_order_id={entry_order_id}, "
                                 f"protective_order_id={getattr(protection_order, 'id', None)}"
                             )
+                            if self.order_journal is not None:
+                                try:
+                                    self.order_journal.append(
+                                        "protective_order_status_uncertain",
+                                        client_order_id=oco_client_order_id,
+                                        symbol=sym,
+                                        entry_order_id=entry_order_id,
+                                        entry_order=snapshot_order(
+                                            final_entry_order,
+                                            role_hint="entry",
+                                            client_order_id=client_order_id,
+                                        ),
+                                        protective_order=(
+                                            None
+                                            if protection_order is None
+                                            else snapshot_order(
+                                                protection_order,
+                                                role_hint="unknown",
+                                                client_order_id=oco_client_order_id,
+                                            )
+                                        ),
+                                        child_orders=[
+                                            snapshot_order(
+                                                leg,
+                                                parent_order_id=getattr(protection_order, "id", None),
+                                            )
+                                            for leg in (getattr(protection_order, "legs", None) or [])
+                                        ],
+                                        error=(
+                                            str(protection_error)
+                                            if protection_error is not None
+                                            else reason_msg
+                                        ),
+                                    )
+                                except Exception as journal_exc:
+                                    self.order_journal_healthy = False
+                                    self.logger.critical(
+                                        f"[Order Journal] Could not persist uncertain OCO state for {sym}: "
+                                        f"{journal_exc}"
+                                    )
                             definite_oco_rejection = (
                                 protection_error is not None
                                 and is_broker_rejection(protection_error)
                             )
+                            if definite_oco_rejection and self.order_journal is not None:
+                                try:
+                                    self.order_journal.append(
+                                        "protective_order_rejected",
+                                        client_order_id=oco_client_order_id,
+                                        symbol=sym,
+                                        entry_order_id=entry_order_id,
+                                        error=str(protection_error),
+                                    )
+                                except Exception as journal_exc:
+                                    self.order_journal_healthy = False
+                                    self.logger.critical(
+                                        f"[Order Journal] Could not persist OCO rejection for {sym}: "
+                                        f"{journal_exc}"
+                                    )
                             if definite_oco_rejection:
                                 _emergency_flatten_filled(filled_quantity, reason_msg)
                             _append_unprotected(reason_msg)
