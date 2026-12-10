@@ -106,6 +106,10 @@ class ICTEquityThresholdProfile:
     def entry_offset(self) -> float:
         return max(self.minimum_tick, self.atr_1m * ENTRY_OFFSET_ATR_FRACTION)
 
+    @property
+    def maximum_zone_proximity(self) -> float:
+        return max(self.minimum_tick, self.atr_5m * 1.5)
+
     def minimum_fvg_gap_for_minutes(self, minutes: int) -> float:
         if minutes <= 0:
             raise ValueError("minutes must be positive")
@@ -128,6 +132,7 @@ class ICTEquityThresholdProfile:
             "level_dedup_distance": self.level_dedup_distance,
             "minimum_htf_fvg_gap": self.minimum_htf_fvg_gap,
             "entry_offset": self.entry_offset,
+            "maximum_zone_proximity": self.maximum_zone_proximity,
         }
 
 

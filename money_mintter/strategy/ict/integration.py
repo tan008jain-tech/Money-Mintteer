@@ -302,6 +302,8 @@ def generate_production_ict_signals(
                 d,
                 liq,
                 thresholds=threshold_profile,
+                slip=0.0,
+                max_risk=float("inf"),
             )
             raw_entries_count += len(raw_entries)
 

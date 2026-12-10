@@ -114,7 +114,7 @@ def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
                 fvg_top = b1[k]["low"]
                 fvg_bot = b1[k - 2]["high"]
                 # FVG should be near the zone (within 8pts)
-                if fvg_bot > zone_top + 8.0:
+                if fvg_bot > zone_top + max_zone_distance:
                     continue
                 # Wait for retest: price dips back to FVG top
                 for j in range(k + 1, min(k + max_retest_wait, len(b1))):
@@ -126,7 +126,7 @@ def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
             if gap >= min_gap:
                 fvg_top = b1[k - 2]["low"]
                 fvg_bot = b1[k]["high"]
-                if fvg_top < zone_bot - 8.0:
+                if fvg_top < zone_bot - max_zone_distance:
                     continue
                 for j in range(k + 1, min(k + max_retest_wait, len(b1))):
                     if b1[j]["high"] >= fvg_bot:
@@ -139,7 +139,8 @@ def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
 # ENRICHED gen_sweep_entries — returns both zone & close prices
 # ═══════════════════════════════════════════════════════════════
 def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
-                               stop_b5=None, kz=None, thresholds=None):
+                               stop_b5=None, kz=None, thresholds=None,
+                               slip=None, max_risk=None):
     """
     Same zone detection as v106, but returns enriched entries:
       ep_zone, ep_close, c1_close/high/low/open, c1_b1_idx, close_confirmed
@@ -156,6 +157,9 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
     minimum_structural_risk = 1.0 if thresholds is None else thresholds.minimum_structural_risk
     minimum_disp_fvg_gap = 0.0 if thresholds is None else thresholds.minimum_fvg_gap_5m
     entry_offset = 1.0 if thresholds is None else thresholds.entry_offset
+    entry_slippage = SLIP if slip is None else float(slip)
+    legacy_risk_cap = max_risk is None
+    risk_cap = MAX_RISK if legacy_risk_cap else float(max_risk)
     entries = []
     used = set()
     session_shs = []
@@ -289,14 +293,14 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                     if len(tf_bars) < 3:
                         continue
                     fvgs = _find_fvgs(
-                    tf_bars,
-                    sw_dir,
-                    min_gap=(
-                        minimum_ifvg_gap
-                        if thresholds is None
-                        else thresholds.minimum_fvg_gap_for_minutes(tf)
-                    ),
-                )
+                        tf_bars,
+                        sw_dir,
+                        min_gap=(
+                            minimum_ifvg_gap
+                            if thresholds is None
+                            else thresholds.minimum_fvg_gap_for_minutes(tf)
+                        ),
+                    )
                     if fvgs:
                         # Use extreme edge (all must be inverted)
                         if sw_dir == "bull":
@@ -347,8 +351,13 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                         leg_ext = max(b5[m]["high"] for m in leg_range) if leg_range else c1["high"]
                         sp = max(sw_lvl, leg_ext) + stop_buffer
                     ep = c1["close"]
-                    risk = abs(ep + (SLIP if sw_dir == "bull" else -SLIP) - sp)
-                    if risk < minimum_structural_risk or risk * PV * CONTRACTS > MAX_RISK:
+                    risk = abs(ep + (entry_slippage if sw_dir == "bull" else -entry_slippage) - sp)
+                    risk_too_large = (
+                        risk * PV * CONTRACTS > risk_cap
+                        if legacy_risk_cap
+                        else risk > risk_cap
+                    )
+                    if risk < minimum_structural_risk or risk_too_large:
                         break
                     # Displacement high/low for structural target capping
                     disp_high = b5[disp_idx]["high"]
@@ -379,14 +388,14 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
             p, c, n = b5[k-1], b5[k], b5[k+1]
             if sw_dir == "bull":
                 gap = n["low"] - p["high"]
-                if gap >= minimum_disp_fvg_gap:
+                if gap > minimum_disp_fvg_gap:
                     ft, fb = n["low"], p["high"]
                     mit = any(b5[j]["close"] < fb for j in range(k+2, len(b5)))
                     if not mit:
                         zones.append({"top": ft, "bot": fb, "ce": (ft+fb)/2, "type": "disp_fvg"})
             else:
                 gap = p["low"] - n["high"]
-                if gap >= minimum_disp_fvg_gap:
+                if gap > minimum_disp_fvg_gap:
                     ft, fb = p["low"], n["high"]
                     mit = any(b5[j]["close"] > ft for j in range(k+2, len(b5)))
                     if not mit:
@@ -421,6 +430,8 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                           if stop_end > max(disp_idx+1, sw_bar) else c1["low"])
                     sp = min(sw_lvl, pl, c1["low"]) - stop_buffer
                     sp_struct = min(sw_lvl, pl) - stop_buffer
+                    if thresholds is not None and abs(c1["close"] - sp) < minimum_structural_risk:
+                        continue
                     rej = c1["low"] < z["ce"] and min(c1["open"], c1["close"]) >= z["bot"]
                     first_touch = {
                         "ep_zone": z["top"] + entry_offset, "ep_close": c1["close"],
@@ -446,6 +457,8 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                           if stop_end > max(disp_idx+1, sw_bar) else c1["high"])
                     sp = max(sw_lvl, ph, c1["high"]) + stop_buffer
                     sp_struct = max(sw_lvl, ph) + stop_buffer
+                    if thresholds is not None and abs(sp - c1["close"]) < minimum_structural_risk:
+                        continue
                     rej = c1["high"] > z["ce"] and max(c1["open"], c1["close"]) <= z["top"]
                     first_touch = {
                         "ep_zone": z["bot"] - entry_offset, "ep_close": c1["close"],
@@ -569,6 +582,9 @@ def apply_entry_mode(raw, mode, b1, b5, ds5, liq_levels, dr15=None, b15=None, d=
             raw["zone_top"], raw["zone_bot"],
             min_gap=0.25 if thresholds is None else thresholds.minimum_fvg_gap_1m,
             entry_buffer=0.25 if thresholds is None else thresholds.entry_offset,
+            max_zone_distance=(
+                8.0 if thresholds is None else thresholds.maximum_zone_proximity
+            ),
         )
         if fvg_ep is None:
             return None

@@ -360,7 +360,7 @@ def test_production_signal_generation_enforces_confirmation_expiry(
         lambda _moment: dt_date(2026, 6, 2),
     )
 
-    t_start = datetime(2026, 6, 2, 13, 30, tzinfo=timezone.utc)
+    t_start = as_of - timedelta(minutes=120)
     b1 = tuple(
         Candle(
             symbol="AAPL",
@@ -371,7 +371,7 @@ def test_production_signal_generation_enforces_confirmation_expiry(
             close=100.5,
             volume=1000.0,
         )
-        for i in range(10)
+        for i in range(120)
     )
     b5 = tuple(
         Candle(
@@ -383,7 +383,7 @@ def test_production_signal_generation_enforces_confirmation_expiry(
             close=101.0,
             volume=5000.0,
         )
-        for i in range(2)
+        for i in range(24)
     )
     acq = _create_verified_acquisition_result(
         symbol="AAPL",
@@ -802,6 +802,13 @@ def test_production_uses_completed_five_minute_setup_data_and_later_one_minute_t
 
 
 
+def _threshold_mapping_bars(bars: tuple[Candle, ...]) -> tuple[dict[str, float], ...]:
+    return tuple(
+        {"high": bar.high, "low": bar.low, "close": bar.close}
+        for bar in bars
+    )
+
+
 def _threshold_bars(
     symbol: str,
     start: datetime,
@@ -837,8 +844,14 @@ def test_equity_threshold_profile_scales_with_instrument_volatility() -> None:
     high_vol_1m = _threshold_bars("HIGH", start, 20, timedelta(minutes=1), 0.50)
     high_vol_5m = _threshold_bars("HIGH", start, 20, timedelta(minutes=5), 1.50)
 
-    low_profile = derive_equity_ict_thresholds(low_vol_1m, low_vol_5m)
-    high_profile = derive_equity_ict_thresholds(high_vol_1m, high_vol_5m)
+    low_profile = derive_equity_ict_thresholds(
+        _threshold_mapping_bars(low_vol_1m),
+        _threshold_mapping_bars(low_vol_5m),
+    )
+    high_profile = derive_equity_ict_thresholds(
+        _threshold_mapping_bars(high_vol_1m),
+        _threshold_mapping_bars(high_vol_5m),
+    )
 
     assert low_profile is not None
     assert high_profile is not None
@@ -855,7 +868,10 @@ def test_equity_threshold_profile_requires_sufficient_completed_history() -> Non
     short_1m = _threshold_bars("AAPL", start, 14, timedelta(minutes=1), 0.2)
     short_5m = _threshold_bars("AAPL", start, 14, timedelta(minutes=5), 0.5)
 
-    assert derive_equity_ict_thresholds(short_1m, short_5m) is None
+    assert derive_equity_ict_thresholds(
+        _threshold_mapping_bars(short_1m),
+        _threshold_mapping_bars(short_5m),
+    ) is None
 
 
 def test_production_derives_and_passes_equity_threshold_profile(
@@ -869,6 +885,8 @@ def test_production_derives_and_passes_equity_threshold_profile(
 
     def capture_entries(*args, **kwargs):
         captured["entry_thresholds"] = kwargs.get("thresholds")
+        captured["entry_slip"] = kwargs.get("slip")
+        captured["entry_max_risk"] = kwargs.get("max_risk")
         return [{
             "ns": int(datetime(2026, 6, 2, 15, 0, tzinfo=timezone.utc).timestamp() * 1e9),
             "zt": "disp_fvg",
@@ -934,5 +952,7 @@ def test_production_derives_and_passes_equity_threshold_profile(
     )
     assert captured["entry_thresholds"] == expected
     assert captured["mode_thresholds"] == expected
+    assert captured["entry_slip"] == 0.0
+    assert captured["entry_max_risk"] == float("inf")
     assert captured["liquidity_kwargs"]["dedup_distance"] == expected.level_dedup_distance
     assert diagnostics["equity_threshold_profile"] == expected.as_dict()
