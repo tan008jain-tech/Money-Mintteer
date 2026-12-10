@@ -783,15 +783,42 @@ class OrderLifecycleJournal:
             if abs(quantity) > tolerance
         }
 
-    def closed_trade_outcomes(self) -> list[dict[str, Any]]:
-        """Return fully closed Money Mintter trades using FIFO-matched broker fills.
+    def closed_trade_outcomes(
+        self,
+        *,
+        require_reconciled: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return FIFO-matched closed trades from Money Mintter-owned broker fills.
 
-        Modelled round-trip costs are read from the persisted entry intent. Alpaca
-        account-level FEE activities are reported separately because they cannot
-        always be attributed to this strategy or these fills.
+        Modelled round-trip costs remain estimates. Alpaca account-level FEE activities
+        are reported separately because they cannot always be attributed to a trade.
+
+        With require_reconciled=True, reject unresolved order intents, unowned legacy
+        close orders, broker/fill quantity mismatches, and ambiguous fill records.
+        This mode is intended for risk brakes, which must never interpret missing
+        accounting evidence as a clean loss-streak reset.
         """
+        if require_reconciled:
+            if self.has_unresolved_entry_intents():
+                raise ValueError("unresolved Money Mintter entry intents remain")
+            if self.has_unresolved_protection_intents():
+                raise ValueError("unresolved Money Mintter protective-order intents remain")
+            legacy_close_ids = self.unowned_legacy_close_order_ids()
+            if legacy_close_ids:
+                raise ValueError(
+                    "unresolved legacy close orders remain: " + ", ".join(legacy_close_ids)
+                )
+            # Validates fill IDs, sides, quantities, order ownership and reported
+            # broker-filled quantities before any realised outcome is used for risk.
+            self.owned_position_quantities()
+
         records = self.owned_order_records()
         if not records:
+            return []
+
+        def _invalid_outcomes(reason: str) -> list[dict[str, Any]]:
+            if require_reconciled:
+                raise ValueError(f"Cannot derive reconciled closed-trade outcomes: {reason}")
             return []
         roles = {
             order_id: str(record.get("order_role", "unknown"))
@@ -833,9 +860,14 @@ class OrderLifecycleJournal:
             fill_time = self._event_time(event)
             order_id = str(event.get("order_id") or "")
             role = roles.get(order_id, "unknown")
+            if require_reconciled and not event.get("transaction_time"):
+                return _invalid_outcomes(
+                    f"fill for order {order_id} lacks broker transaction_time"
+                )
             if fill_time is None or role == "unknown":
-                # Do not derive a streak from incomplete or ambiguous MM fills.
-                return []
+                return _invalid_outcomes(
+                    f"fill for order {order_id} has an invalid timestamp or unknown order role"
+                )
             if role in {"entry", *EXIT_ROLES}:
                 fills.append((fill_time, event, role))
         fills.sort(key=lambda item: item[0])
@@ -862,7 +894,9 @@ class OrderLifecycleJournal:
                 or not price.is_finite()
                 or price <= 0
             ):
-                return []
+                return _invalid_outcomes(
+                    f"fill for order {order_id} has invalid symbol, side, quantity or price"
+                )
 
             if role == "entry":
                 client_id = str(records[order_id].get("client_order_id") or "")
@@ -880,7 +914,9 @@ class OrderLifecycleJournal:
                     },
                 )
                 if trade["symbol"] != symbol or (trade["side"] == "long") != (side_sign > 0):
-                    return []
+                    return _invalid_outcomes(
+                        f"entry fills for order {order_id} change symbol or direction"
+                    )
                 trade["opened_quantity"] += quantity
                 trade["remaining_quantity"] += quantity
                 inventory.setdefault(symbol, []).append(
@@ -903,7 +939,9 @@ class OrderLifecycleJournal:
                     None,
                 )
                 if matching_index is None:
-                    return []
+                    return _invalid_outcomes(
+                        f"exit fill for order {order_id} has no matching Money Mintter entry lot"
+                    )
                 lot = lots[matching_index]
                 matched = min(remaining, abs(lot["signed_quantity"]))
                 trade = lot["trade"]

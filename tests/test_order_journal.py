@@ -1752,3 +1752,36 @@ def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
     }
     assert journal.owned_position_quantities() == {"AAPL": Decimal("1")}
     assert not journal.has_unresolved_protection_intents()
+
+
+def test_reconciled_closed_trade_outcomes_reject_fill_without_broker_transaction_time(tmp_path):
+    journal = OrderLifecycleJournal(tmp_path / "missing-fill-time.jsonl")
+    client_id = "mm-ict-missing-time"
+    journal.append(
+        "entry_order_finalized",
+        client_order_id=client_id,
+        entry_order={
+            "order_id": "missing-time-entry",
+            "client_order_id": client_id,
+            "symbol": "AAPL",
+            "side": "buy",
+            "order_type": "limit",
+            "time_in_force": "ioc",
+            "status": "filled",
+            "qty": "1",
+            "filled_qty": "1",
+            "order_role": "entry",
+        },
+    )
+    journal.append(
+        "fill",
+        fill_id="missing-time-fill",
+        order_id="missing-time-entry",
+        symbol="AAPL",
+        side="buy",
+        qty="1",
+        price="100",
+    )
+
+    with pytest.raises(ValueError, match="lacks broker transaction_time"):
+        journal.closed_trade_outcomes(require_reconciled=True)

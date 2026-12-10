@@ -1948,23 +1948,30 @@ class LivePortfolioManager:
         journal = getattr(self, "order_journal", None)
         if journal is not None and settings.loss_streak_cooldown_minutes > 0:
             try:
-                outcomes = journal.closed_trade_outcomes()
+                outcomes = journal.closed_trade_outcomes(require_reconciled=True)
+                for outcome in outcomes:
+                    realised_gross = float(outcome["realized_gross_pnl_usd"])
+                    closed_at = outcome["closed_at"]
+                    if (
+                        not isfinite(realised_gross)
+                        or not isinstance(closed_at, datetime)
+                        or closed_at.tzinfo is None
+                        or closed_at.utcoffset() is None
+                    ):
+                        raise ValueError("closed trade has invalid realised P&L or close timestamp")
             except Exception as exc:
                 self.order_journal_healthy = False
                 self.logger.critical(
-                    f"[Risk] Could not derive the closed-trade loss streak from the lifecycle journal: {exc}. "
-                    "New entries are disabled."
+                    f"[Risk] Could not derive a reconciled closed-trade loss streak from the lifecycle journal: "
+                    f"{exc}. New entries are disabled."
                 )
                 return 0
             streak_size = settings.max_consecutive_losses
             recent = outcomes[-streak_size:]
             if len(recent) >= streak_size:
-                def _is_loss(outcome: dict[str, Any]) -> bool:
-                    if outcome.get("estimated_cost_available"):
-                        return float(outcome["estimated_net_pnl_usd"]) < 0
-                    return float(outcome["realized_gross_pnl_usd"]) <= 0
-
-                if all(_is_loss(outcome) for outcome in recent):
+                # Use actual matched-fill gross P&L only. Estimated costs are useful
+                # for admission/reporting, but are not realised trade outcomes.
+                if all(float(outcome["realized_gross_pnl_usd"]) <= 0.0 for outcome in recent):
                     last_close = recent[-1]["closed_at"]
                     cooldown_until = last_close + timedelta(
                         minutes=settings.loss_streak_cooldown_minutes
@@ -1972,7 +1979,8 @@ class LivePortfolioManager:
                     remaining_seconds = (cooldown_until - execution_now).total_seconds()
                     if remaining_seconds > 0:
                         self.logger.critical(
-                            f"[Risk] {streak_size} consecutive closed Money Mintter losses; "
+                            f"[Risk] {streak_size} consecutive closed Money Mintter gross losses "
+                            "(actual matched fills; per-trade fees are not attributed); "
                             f"entry cooldown active for {remaining_seconds / 60.0:.1f} more minutes "
                             f"(until {cooldown_until.isoformat()})."
                         )
