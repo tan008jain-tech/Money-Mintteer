@@ -47,11 +47,34 @@ class Broker:
         ).lower()
         if order_class_value == "oco":
             self.oco_submissions += 1
+            order_id = f"protective-order-{self.oco_submissions}"
+            group_id = f"oco-group-{self.oco_submissions}"
             return SimpleNamespace(
-                id=f"protective-order-{self.oco_submissions}",
+                id=order_id,
                 status="new",
+                group_id=group_id,
+                group_role="take_profit",
+                symbol=request.symbol,
+                side=request.side,
+                type="limit",
+                qty=str(request.qty),
+                limit_price=str(request.take_profit.limit_price),
+                time_in_force=request.time_in_force,
                 order_class="oco",
-                legs=[SimpleNamespace(id="tp"), SimpleNamespace(id="sl")],
+                legs=[
+                    SimpleNamespace(
+                        id=f"{order_id}-sl",
+                        status="new",
+                        group_id=group_id,
+                        group_role="stop_loss",
+                        symbol=request.symbol,
+                        side=request.side,
+                        type="stop",
+                        qty=str(request.qty),
+                        stop_price=str(request.stop_loss.stop_price),
+                        time_in_force=request.time_in_force,
+                    )
+                ],
             )
 
         self.submissions += 1

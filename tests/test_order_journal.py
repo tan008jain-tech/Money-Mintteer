@@ -397,27 +397,32 @@ def test_ict_submission_persists_intent_and_broker_parent_child_ids(tmp_path, mo
             ).lower()
             if order_class_value == "oco":
                 self.protection_request = request
+                group_id = "protective-group-id"
                 return SimpleNamespace(
                     id="protective-order-id",
                     status="new",
+                    group_id=group_id,
+                    group_role="take_profit",
+                    symbol="AAPL",
+                    side="sell",
+                    type="limit",
+                    qty=str(request.qty),
+                    limit_price=str(request.take_profit.limit_price),
+                    time_in_force=request.time_in_force,
                     order_class="oco",
                     legs=[
                         SimpleNamespace(
-                            id="take-profit-id",
-                            type="limit",
-                            group_role="take_profit",
-                            symbol="AAPL",
-                            side="sell",
-                            qty=str(request.qty),
-                        ),
-                        SimpleNamespace(
                             id="stop-loss-id",
-                            type="stop",
+                            status="new",
+                            group_id=group_id,
                             group_role="stop_loss",
+                            type="stop",
                             symbol="AAPL",
                             side="sell",
                             qty=str(request.qty),
-                        ),
+                            stop_price=str(request.stop_loss.stop_price),
+                            time_in_force=request.time_in_force,
+                        )
                     ],
                 )
             self.request = request
@@ -479,10 +484,9 @@ def test_ict_submission_persists_intent_and_broker_parent_child_ids(tmp_path, mo
     assert events[1]["entry_order"]["order_id"] == "parent-order-id"
     assert events[3]["protective_order"]["order_id"] == "protective-order-id"
     assert events[2]["client_order_id"].startswith("mm-ict-oco-")
-    assert {leg["order_role"] for leg in events[3]["child_orders"]} == {
-        "take_profit",
-        "stop_loss",
-    }
+    assert events[3]["protective_order"]["order_role"] == "take_profit"
+    assert {leg["order_role"] for leg in events[3]["child_orders"]} == {"stop_loss"}
+    assert events[3]["protective_order"]["group_id"] == events[3]["child_orders"][0]["group_id"]
     assert broker.protection_request is not None
 
 

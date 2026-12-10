@@ -45,16 +45,35 @@ class RecordingBroker:
         ).lower()
         if order_class_value == "oco":
             self.oco_count += 1
-            return type(
-                "OCOOrder",
-                (),
-                {
-                    "id": f"oco_{self.oco_count}",
-                    "status": "new",
-                    "order_class": "oco",
-                    "legs": [SimpleNamespace(id="tp"), SimpleNamespace(id="sl")],
-                },
-            )()
+            order_id = f"oco_{self.oco_count}"
+            group_id = f"oco-group-{self.oco_count}"
+            return SimpleNamespace(
+                id=order_id,
+                status="new",
+                group_id=group_id,
+                group_role="take_profit",
+                symbol=req.symbol,
+                side=req.side,
+                type="limit",
+                qty=str(req.qty),
+                limit_price=str(req.take_profit.limit_price),
+                time_in_force=req.time_in_force,
+                order_class="oco",
+                legs=[
+                    SimpleNamespace(
+                        id=f"{order_id}-sl",
+                        status="new",
+                        group_id=group_id,
+                        group_role="stop_loss",
+                        symbol=req.symbol,
+                        side=req.side,
+                        type="stop",
+                        qty=str(req.qty),
+                        stop_price=str(req.stop_loss.stop_price),
+                        time_in_force=req.time_in_force,
+                    )
+                ],
+            )
         self.entry_count += 1
         self.submitted.append(req.symbol)
         return type(
