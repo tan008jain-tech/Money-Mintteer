@@ -97,7 +97,8 @@ def calc_rsi(bars, end_idx, period=14):
 # HELPER: Find 1m FVG near zone after touch
 # ═══════════════════════════════════════════════════════════════
 def find_1m_fvg(b1, touch_idx, direction, zone_top, zone_bot, max_scan=12,
-                max_retest_wait=15, min_gap=0.25, entry_buffer=0.25):
+                max_retest_wait=15, min_gap=0.25, entry_buffer=0.25,
+                max_zone_distance=8.0):
     """
     After zone touch at touch_idx, scan next 1m bars for an FVG in the
     signal direction.  Return (fvg_entry_price, entry_bar_idx) or (None, None).

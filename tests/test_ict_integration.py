@@ -956,3 +956,34 @@ def test_production_derives_and_passes_equity_threshold_profile(
     assert captured["entry_max_risk"] == float("inf")
     assert captured["liquidity_kwargs"]["dedup_distance"] == expected.level_dedup_distance
     assert diagnostics["equity_threshold_profile"] == expected.as_dict()
+
+
+
+def test_1m_fvg_zone_proximity_is_configurable() -> None:
+    bars = [
+        {"low": 110.0, "high": 111.0, "close": 110.5},
+        {"low": 110.0, "high": 111.0, "close": 110.5},
+        {"low": 121.0, "high": 122.0, "close": 121.5},
+        {"low": 121.5, "high": 122.5, "close": 122.0},
+        {"low": 121.2, "high": 122.2, "close": 121.7},
+        {"low": 120.5, "high": 121.5, "close": 121.0},
+    ]
+
+    legacy = bem.find_1m_fvg(
+        bars,
+        touch_idx=0,
+        direction="bull",
+        zone_top=101.0,
+        zone_bot=99.0,
+    )
+    equity_scaled = bem.find_1m_fvg(
+        bars,
+        touch_idx=0,
+        direction="bull",
+        zone_top=101.0,
+        zone_bot=99.0,
+        max_zone_distance=12.0,
+    )
+
+    assert legacy == (None, None)
+    assert equity_scaled == (121.25, 5)
