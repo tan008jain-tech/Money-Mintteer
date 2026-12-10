@@ -743,10 +743,15 @@ def test_risk_or_capital_rejection_backfills_next_candidate(monkeypatch: pytest.
     logger = logging.getLogger("phase2c_backfill")
     submitted: list[str] = []
 
-    class RecordingBroker:
+    class RecordingBroker(FakeExecutionTradingClient):
         def submit_order(self, req):
-            submitted.append(req.symbol)
-            return type("Order", (), {"order_class": "bracket", "legs": [1, 2], "id": "valid_order"})()
+            order_class = getattr(req, "order_class", None)
+            order_class_value = (
+                order_class.value if hasattr(order_class, "value") else str(order_class or "")
+            ).lower()
+            if order_class_value != "oco" and not str(getattr(req, "client_order_id", "")).startswith("mm-ict-emergency-"):
+                submitted.append(req.symbol)
+            return super().submit_order(req)
 
     pm = LivePortfolioManager(
         RecordingBroker(),
