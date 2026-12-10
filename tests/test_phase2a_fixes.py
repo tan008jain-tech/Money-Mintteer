@@ -33,13 +33,41 @@ class FakeQuoteClient:
 class RecordingBroker:
     def __init__(self):
         self.submitted = []
+        self.entry_count = 0
+        self.oco_count = 0
+        self.requests = []
 
     def submit_order(self, req):
+        self.requests.append(req)
+        order_class = getattr(req, "order_class", None)
+        order_class_value = (
+            order_class.value if hasattr(order_class, "value") else str(order_class or "")
+        ).lower()
+        if order_class_value == "oco":
+            self.oco_count += 1
+            return type(
+                "OCOOrder",
+                (),
+                {
+                    "id": f"oco_{self.oco_count}",
+                    "status": "new",
+                    "order_class": "oco",
+                    "legs": [SimpleNamespace(id="tp"), SimpleNamespace(id="sl")],
+                },
+            )()
+        self.entry_count += 1
         self.submitted.append(req.symbol)
         return type(
-            "Ord",
+            "EntryOrder",
             (),
-            {"order_class": "bracket", "legs": [1, 2], "id": f"ord_{req.symbol}"}
+            {
+                "id": f"entry_{self.entry_count}",
+                "status": "filled",
+                "filled_qty": str(req.qty),
+                "filled_avg_price": str(req.limit_price),
+                "order_class": "simple",
+                "legs": None,
+            },
         )()
 
 

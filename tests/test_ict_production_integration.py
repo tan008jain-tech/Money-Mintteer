@@ -37,14 +37,14 @@ class FakeQuoteClient:
 
 
 class FakeExecutionTradingClient:
-    """Minimal broker fake for IOC entry and filled-quantity OCO protection tests."""
+    """Minimal broker fake for terminal IOC entries and filled-quantity OCO protection."""
 
     def __init__(
         self,
         *,
         entry_status: str = "filled",
         filled_qty: str | None = None,
-        filled_avg_price: str = "100.00",
+        filled_avg_price: str | None = None,
         protection_mode: str = "verified",
     ) -> None:
         self.entry_status = entry_status
@@ -54,6 +54,9 @@ class FakeExecutionTradingClient:
         self.requests = []
         self.orders = {}
         self.cancelled = []
+        self.entry_count = 0
+        self.oco_count = 0
+        self.emergency_count = 0
 
     def submit_order(self, request):
         self.requests.append(request)
@@ -61,54 +64,59 @@ class FakeExecutionTradingClient:
         order_class_value = (
             order_class.value if hasattr(order_class, "value") else str(order_class or "")
         ).lower()
+        client_order_id = str(getattr(request, "client_order_id", "") or "")
 
-        if len(self.requests) == 1:
-            fill_qty = self.filled_qty
-            if fill_qty is None:
-                fill_qty = str(request.qty) if self.entry_status == "filled" else "0"
-            entry = SimpleNamespace(
-                id="entry-order-1",
-                status=self.entry_status,
-                filled_qty=fill_qty,
-                filled_avg_price=self.filled_avg_price if float(fill_qty) > 0 else None,
+        if order_class_value == "oco":
+            self.oco_count += 1
+            order_id = f"oco-order-{self.oco_count}"
+            if self.protection_mode == "reject":
+                raise ValueError("Order rejected by broker: OCO not accepted")
+            legs = []
+            if self.protection_mode != "unverified":
+                legs = [
+                    SimpleNamespace(id=f"{order_id}-tp", symbol=request.symbol, order_type="limit"),
+                    SimpleNamespace(id=f"{order_id}-sl", symbol=request.symbol, order_type="stop"),
+                ]
+            protection = SimpleNamespace(
+                id=order_id,
+                status="new",
+                order_class="oco",
+                legs=legs,
+            )
+            self.orders[order_id] = protection
+            return protection
+
+        if client_order_id.startswith("mm-ict-emergency-"):
+            self.emergency_count += 1
+            order_id = f"emergency-close-{self.emergency_count}"
+            emergency = SimpleNamespace(
+                id=order_id,
+                status="accepted",
+                filled_qty="0",
                 order_class="simple",
                 legs=None,
             )
-            self.orders["entry-order-1"] = entry
-            return entry
+            self.orders[order_id] = emergency
+            return emergency
 
-        if order_class_value == "oco":
-            if self.protection_mode == "reject":
-                raise ValueError("Order rejected by broker: OCO not accepted")
-            if self.protection_mode == "unverified":
-                protection = SimpleNamespace(
-                    id="oco-order-1",
-                    status="new",
-                    order_class="oco",
-                    legs=[],
-                )
-            else:
-                protection = SimpleNamespace(
-                    id="oco-order-1",
-                    status="new",
-                    order_class="oco",
-                    legs=[
-                        SimpleNamespace(id="oco-tp-1", symbol=request.symbol, order_type="limit"),
-                        SimpleNamespace(id="oco-sl-1", symbol=request.symbol, order_type="stop"),
-                    ],
-                )
-            self.orders["oco-order-1"] = protection
-            return protection
-
-        emergency = SimpleNamespace(
-            id="emergency-close-1",
-            status="accepted",
-            filled_qty="0",
+        self.entry_count += 1
+        order_id = f"entry-order-{self.entry_count}"
+        fill_qty = self.filled_qty
+        if fill_qty is None:
+            fill_qty = str(request.qty) if self.entry_status == "filled" else "0"
+        avg_price = self.filled_avg_price
+        if avg_price is None and float(fill_qty) > 0:
+            avg_price = str(getattr(request, "limit_price", 100.0))
+        entry = SimpleNamespace(
+            id=order_id,
+            status=self.entry_status,
+            filled_qty=fill_qty,
+            filled_avg_price=avg_price if float(fill_qty) > 0 else None,
             order_class="simple",
             legs=None,
         )
-        self.orders["emergency-close-1"] = emergency
-        return emergency
+        self.orders[order_id] = entry
+        return entry
 
     def get_order_by_id(self, order_id, filter=None):
         return self.orders[order_id]
@@ -118,8 +126,6 @@ class FakeExecutionTradingClient:
         order = self.orders[order_id]
         order.status = "canceled"
         return order
-
-
 
 
 
@@ -563,14 +569,15 @@ def test_ict_position_notional_respects_stricter_configured_cap(
     logger = logging.getLogger("ict_position_cap")
     submitted: list[object] = []
 
-    class RecordingBroker:
+    class RecordingBroker(FakeExecutionTradingClient):
         def submit_order(self, request):
-            submitted.append(request)
-            return type(
-                "Order",
-                (),
-                {"order_class": "bracket", "legs": [1, 2], "id": "cap-test"},
-            )()
+            order_class = getattr(request, "order_class", None)
+            order_class_value = (
+                order_class.value if hasattr(order_class, "value") else str(order_class or "")
+            ).lower()
+            if order_class_value != "oco" and not str(getattr(request, "client_order_id", "")).startswith("mm-ict-emergency-"):
+                submitted.append(request)
+            return super().submit_order(request)
 
     equity = 100_000.0
     manager = LivePortfolioManager(
@@ -684,10 +691,15 @@ def test_pending_orders_consume_capacity_and_duplicate_symbols_are_filtered(monk
     logger = logging.getLogger("phase2c_capacity")
     submitted: list[str] = []
 
-    class RecordingBroker:
+    class RecordingBroker(FakeExecutionTradingClient):
         def submit_order(self, req):
-            submitted.append(req.symbol)
-            return type("Order", (), {"order_class": "bracket", "legs": [1, 2], "id": f"id_{req.symbol}"})()
+            order_class = getattr(req, "order_class", None)
+            order_class_value = (
+                order_class.value if hasattr(order_class, "value") else str(order_class or "")
+            ).lower()
+            if order_class_value != "oco" and not str(getattr(req, "client_order_id", "")).startswith("mm-ict-emergency-"):
+                submitted.append(req.symbol)
+            return super().submit_order(req)
 
     pm = LivePortfolioManager(
         RecordingBroker(),
@@ -770,10 +782,15 @@ def test_max_open_positions_setting_is_enforced_against_positions_and_orders(mon
     logger = logging.getLogger("phase2c_capacity_config")
     submitted: list[str] = []
 
-    class RecordingBroker:
+    class RecordingBroker(FakeExecutionTradingClient):
         def submit_order(self, req):
-            submitted.append(req.symbol)
-            return type("Order", (), {"order_class": "bracket", "legs": [1, 2], "id": "unexpected"})()
+            order_class = getattr(req, "order_class", None)
+            order_class_value = (
+                order_class.value if hasattr(order_class, "value") else str(order_class or "")
+            ).lower()
+            if order_class_value != "oco":
+                submitted.append(req.symbol)
+            return super().submit_order(req)
 
     pm = LivePortfolioManager(
         RecordingBroker(),
@@ -814,14 +831,10 @@ def test_short_bracket_stop_respects_alpaca_market_price_buffer(
     logger = logging.getLogger("short_bracket_stop_price_buffer")
     submitted = []
 
-    class Broker:
+    class Broker(FakeExecutionTradingClient):
         def submit_order(self, request):
             submitted.append(request)
-            return type(
-                "Order",
-                (),
-                {"order_class": "bracket", "legs": [1, 2], "id": "short-stop-test"},
-            )()
+            return super().submit_order(request)
 
     pm = LivePortfolioManager(
         Broker(),
@@ -848,11 +861,13 @@ def test_short_bracket_stop_respects_alpaca_market_price_buffer(
         )
 
     assert sent == expected_orders
-    assert len(submitted) == expected_orders
+    assert len(submitted) == expected_orders * 2
     if expected_orders == 0:
         assert "REJECTED_SHORT_STOP_PRICE_DISTANCE" in caplog.text
     else:
-        assert submitted[0].stop_loss.stop_price == pytest.approx(342.04)
+        assert submitted[0].limit_price == pytest.approx(340.00)
+        assert submitted[1].order_class.value == "oco"
+        assert submitted[1].stop_loss.stop_price == pytest.approx(342.04)
 
 
 def test_execution_preflight_rejects_stale_quote() -> None:
@@ -1277,7 +1292,7 @@ def test_ict_ioc_zero_fill_does_not_consume_slot_or_submit_exits() -> None:
 
 
 def test_ict_oco_rejection_triggers_emergency_flatten_for_filled_quantity() -> None:
-    from alpaca.trading.requests import MarketOrderRequest
+    from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest
 
     client = FakeExecutionTradingClient(protection_mode="reject")
     unprotected_reasons = []

@@ -386,33 +386,49 @@ def test_ict_submission_persists_intent_and_broker_parent_child_ids(tmp_path, mo
     class Broker:
         def __init__(self):
             self.request = None
+            self.protection_request = None
 
         def submit_order(self, request):
+            order_class = getattr(request, "order_class", None)
+            order_class_value = (
+                order_class.value if hasattr(order_class, "value") else str(order_class or "")
+            ).lower()
+            if order_class_value == "oco":
+                self.protection_request = request
+                return SimpleNamespace(
+                    id="protective-order-id",
+                    status="new",
+                    order_class="oco",
+                    legs=[
+                        SimpleNamespace(
+                            id="take-profit-id",
+                            type="limit",
+                            group_role="take_profit",
+                            symbol="AAPL",
+                            side="sell",
+                            qty=str(request.qty),
+                        ),
+                        SimpleNamespace(
+                            id="stop-loss-id",
+                            type="stop",
+                            group_role="stop_loss",
+                            symbol="AAPL",
+                            side="sell",
+                            qty=str(request.qty),
+                        ),
+                    ],
+                )
             self.request = request
             existing = journal.read_events()
             assert existing and existing[-1]["event_type"] == "entry_intent"
             return SimpleNamespace(
                 id="parent-order-id",
                 client_order_id=request.client_order_id,
-                order_class="bracket",
-                legs=[
-                    SimpleNamespace(
-                        id="take-profit-id",
-                        type="limit",
-                        group_role="take_profit",
-                        symbol="AAPL",
-                        side="sell",
-                        qty="10",
-                    ),
-                    SimpleNamespace(
-                        id="stop-loss-id",
-                        type="stop",
-                        group_role="stop_loss",
-                        symbol="AAPL",
-                        side="sell",
-                        qty="10",
-                    ),
-                ],
+                status="filled",
+                filled_qty=str(request.qty),
+                filled_avg_price=str(request.limit_price),
+                order_class="simple",
+                legs=None,
             )
 
     broker = Broker()
@@ -453,14 +469,17 @@ def test_ict_submission_persists_intent_and_broker_parent_child_ids(tmp_path, mo
     assert broker.request.client_order_id.startswith("mm-ict-")
     assert [event["event_type"] for event in events] == [
         "entry_intent",
-        "entry_order_submitted",
+        "entry_order_finalized",
+        "protective_order_submitted",
     ]
     assert events[0]["client_order_id"] == broker.request.client_order_id
-    assert events[1]["parent_order"]["order_id"] == "parent-order-id"
-    assert {leg["order_role"] for leg in events[1]["child_orders"]} == {
+    assert events[1]["entry_order"]["order_id"] == "parent-order-id"
+    assert events[2]["protective_order"]["order_id"] == "protective-order-id"
+    assert {leg["order_role"] for leg in events[2]["child_orders"]} == {
         "take_profit",
         "stop_loss",
     }
+    assert broker.protection_request is not None
 
 
 def test_ict_submission_fails_closed_when_intent_cannot_be_persisted(monkeypatch):

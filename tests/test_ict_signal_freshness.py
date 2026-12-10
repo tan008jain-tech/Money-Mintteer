@@ -37,15 +37,32 @@ class Broker:
     def __init__(self) -> None:
         self.submissions = 0
         self.requests = []
+        self.oco_submissions = 0
 
     def submit_order(self, request):
-        self.submissions += 1
         self.requests.append(request)
+        order_class = getattr(request, "order_class", None)
+        order_class_value = (
+            order_class.value if hasattr(order_class, "value") else str(order_class or "")
+        ).lower()
+        if order_class_value == "oco":
+            self.oco_submissions += 1
+            return SimpleNamespace(
+                id=f"protective-order-{self.oco_submissions}",
+                status="new",
+                order_class="oco",
+                legs=[SimpleNamespace(id="tp"), SimpleNamespace(id="sl")],
+            )
+
+        self.submissions += 1
         return SimpleNamespace(
-            id="parent-order",
+            id=f"parent-order-{self.submissions}",
             client_order_id=getattr(request, "client_order_id", None),
-            order_class="bracket",
-            legs=[SimpleNamespace(id="tp"), SimpleNamespace(id="sl")],
+            status="filled",
+            filled_qty=str(request.qty),
+            filled_avg_price=str(request.limit_price),
+            order_class="simple",
+            legs=None,
         )
 
 
@@ -151,7 +168,7 @@ def test_newest_valid_instruction_for_symbol_is_selected_first(monkeypatch) -> N
 
     assert sent == 1
     assert broker.submissions == 1
-    assert broker.requests[0].take_profit.limit_price == pytest.approx(106.0)
+    assert broker.requests[1].take_profit.limit_price == pytest.approx(106.0)
 
 
 def test_rejected_newest_instruction_does_not_consume_symbol_opportunity(monkeypatch) -> None:
@@ -177,7 +194,7 @@ def test_rejected_newest_instruction_does_not_consume_symbol_opportunity(monkeyp
 
     assert sent == 1
     assert broker.submissions == 1
-    assert broker.requests[0].take_profit.limit_price == pytest.approx(105.0)
+    assert broker.requests[1].take_profit.limit_price == pytest.approx(105.0)
 
 
 def test_future_ict_instruction_is_rejected_before_quote_or_submit() -> None:
