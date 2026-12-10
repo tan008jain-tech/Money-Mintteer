@@ -6,7 +6,7 @@ import sys
 import time
 from datetime import datetime, timedelta, timezone, time as dt_time
 from math import isfinite
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Any
 from zoneinfo import ZoneInfo
 import socket
@@ -16,8 +16,8 @@ from uuid import uuid4
 from dotenv import load_dotenv
 
 from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetOrdersRequest, GetAssetsRequest, GetOrderByIdRequest
-from alpaca.trading.enums import OrderSide, TimeInForce, QueryOrderStatus, OrderClass, AssetClass, AssetStatus
+from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetOrdersRequest, GetAssetsRequest, GetOrderByIdRequest
+from alpaca.trading.enums import OrderSide, OrderType, TimeInForce, QueryOrderStatus, OrderClass, AssetClass, AssetStatus
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
@@ -2031,15 +2031,26 @@ class LivePortfolioManager:
                         )
                         return orders_sent
 
-                order_req = MarketOrderRequest(
+                # A marketable limit IOC entry prevents an unfilled remainder from
+                # resting in the market. Protective OCO exits are submitted only
+                # after the broker confirms the terminal filled quantity. This is
+                # intentional: Alpaca bracket child orders do not activate until
+                # the entire parent entry is filled.
+                limit_rounding = ROUND_DOWN if side_val is Side.BUY else ROUND_UP
+                entry_limit_price = float(
+                    Decimal(str(curr_price)).quantize(
+                        Decimal("0.01"),
+                        rounding=limit_rounding,
+                    )
+                )
+                order_req = LimitOrderRequest(
                     symbol=sym,
                     qty=qty,
                     side=alpaca_side,
-                    time_in_force=TimeInForce.DAY,
+                    type=OrderType.LIMIT,
+                    time_in_force=TimeInForce.IOC,
+                    limit_price=entry_limit_price,
                     client_order_id=client_order_id,
-                    order_class=OrderClass.BRACKET,
-                    take_profit=TakeProfitRequest(limit_price=round(tp_price, 2)),
-                    stop_loss=StopLossRequest(stop_price=round(sl_price, 2)),
                 )
                 side_str = "bull" if side_val is Side.BUY else "bear"
                 if dedup_tracker is not None:
@@ -2047,90 +2058,393 @@ class LivePortfolioManager:
 
                 attempted_symbols.add(norm_sym)
                 submission_attempted = True
-                submitted_order = self.trading_client.submit_order(order_req)
-                if self.order_journal is not None:
-                    parent_order = snapshot_order(
-                        submitted_order,
-                        role_hint="entry",
-                        client_order_id=client_order_id,
-                    )
-                    parent_order_id = parent_order.get("order_id")
-                    child_orders = [
-                        snapshot_order(leg, parent_order_id=parent_order_id)
-                        for leg in (getattr(submitted_order, "legs", None) or [])
-                    ]
-                    self.order_journal.append(
-                        "entry_order_submitted",
-                        client_order_id=client_order_id,
-                        symbol=sym,
-                        parent_order=parent_order,
-                        child_orders=child_orders,
-                    )
-                oc = getattr(submitted_order, "order_class", None)
-                oc_val = oc.value if hasattr(oc, "value") else str(oc) if oc is not None else None
-                oc_lower = oc_val.lower() if oc_val is not None else None
-                legs = getattr(submitted_order, "legs", None)
-
-                self.logger.info(
-                    f"ORDER SUBMITTED (class={oc_val if oc is not None else 'unknown'}): "
-                    f"{alpaca_side.value} {qty} shares of {sym} @ ~${curr_price:.2f} "
-                    f"(SL: ${sl_price:.2f}, TP: ${tp_price:.2f}, "
-                    f"Liquidity Target: {getattr(inst, 'target_source', 'unknown')}, "
-                    f"Signal RR: {getattr(inst, 'reward_risk', rr):.2f})"
-                )
-
                 reserve_slot = False
-                if oc_lower is None or legs is None:
-                    # Broker returned a response, but bracket protection is not verified.
-                    # Keep pending and reserve capacity until next-cycle reconciliation.
-                    self.logger.warning(
-                        f"ORDER RESPONSE AMBIGUOUS for {sym} id={getattr(submitted_order, 'id', 'unknown')}; "
-                        "retaining pending state and reserving slot/risk until broker reconciliation."
-                    )
-                    self.last_submit_failures += 1
-                    reserve_slot = True
-                elif oc_lower == "bracket" and isinstance(legs, list) and len(legs) >= 2:
-                    self.logger.info(
-                        f"ORDER CONFIRMED: {sym} id={getattr(submitted_order, 'id', 'unknown')} "
-                        f"class=bracket legs={len(legs)}"
-                    )
-                    orders_sent += 1
-                    reserve_slot = True
-                    if dedup_tracker is not None:
-                        dedup_tracker.mark_executed(
-                            sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot
-                        )
-                else:
-                    reason_msg = (
-                        f"unprotected order: class={oc_val}, "
-                        f"legs={len(legs) if isinstance(legs, list) else legs}"
-                    )
-                    self.logger.critical(
-                        f"UNPROTECTED ORDER {sym} id={getattr(submitted_order, 'id', 'unknown')} "
-                        f"class={oc_val} legs={len(legs) if isinstance(legs, list) else 0}"
-                    )
+                reservation_qty = float(qty)
+                reservation_price = curr_price
+                reservation_risk = decision_obj.capital_at_risk
+
+                submitted_order = self.trading_client.submit_order(order_req)
+                entry_order_id = getattr(submitted_order, "id", None)
+
+                terminal_statuses = {"filled", "canceled", "expired", "rejected", "done_for_day"}
+
+                def _status_value(order: Any) -> str:
+                    raw_status = getattr(order, "status", None)
+                    raw_value = getattr(raw_status, "value", raw_status)
+                    return str(raw_value).lower().rsplit(".", 1)[-1]
+
+                def _wait_for_ioc_terminal(order: Any) -> tuple[Any, bool]:
+                    current_order = order
+                    if _status_value(current_order) in terminal_statuses:
+                        return current_order, True
+
+                    if not entry_order_id or not hasattr(self.trading_client, "get_order_by_id"):
+                        return current_order, False
+
+                    # IOC orders should resolve promptly. Poll the broker rather
+                    # than treating the initial acknowledgement as a final fill.
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline:
+                        try:
+                            current_order = self.trading_client.get_order_by_id(entry_order_id)
+                        except Exception as query_error:
+                            self.logger.warning(
+                                f"[Execution] IOC status query pending for {sym}: {query_error}"
+                            )
+                        if _status_value(current_order) in terminal_statuses:
+                            return current_order, True
+                        time.sleep(0.10)
+
+                    # If the broker has not finalized the IOC, explicitly cancel
+                    # and require a terminal broker state before protecting a
+                    # potentially partial fill.
                     try:
-                        if getattr(submitted_order, "id", None):
-                            self.trading_client.cancel_order_by_id(submitted_order.id)
-                    except Exception as cancel_err:
-                        self.logger.error(f"Failed to cancel unprotected order {sym}: {cancel_err}")
-                    self.logger.critical(
-                        f"Immediate symbol-wide close for {sym} was suppressed; "
-                        "session cleanup will reconcile and liquidate only Money Mintter's verified filled quantity."
-                    )
+                        self.trading_client.cancel_order_by_id(entry_order_id)
+                    except Exception as cancel_error:
+                        self.logger.warning(
+                            f"[Execution] IOC cancellation request for {sym} was uncertain: {cancel_error}"
+                        )
+
+                    deadline = time.monotonic() + 1.5
+                    while time.monotonic() < deadline:
+                        try:
+                            current_order = self.trading_client.get_order_by_id(entry_order_id)
+                        except Exception as query_error:
+                            self.logger.warning(
+                                f"[Execution] IOC final status query pending for {sym}: {query_error}"
+                            )
+                        if _status_value(current_order) in terminal_statuses:
+                            return current_order, True
+                        time.sleep(0.10)
+                    return current_order, False
+
+                def _append_unprotected(reason: str) -> None:
                     self.last_submit_failures += 1
-                    reserve_slot = True
+                    self.logger.critical(
+                        f"[UNPROTECTED POSITION] {sym}: {reason}. "
+                        "Position capacity remains reserved pending broker reconciliation."
+                    )
                     if self.on_unprotected is not None:
                         try:
-                            self.on_unprotected(reason_msg)
-                        except Exception as cb_err:
-                            self.logger.error(f"Error in on_unprotected callback: {cb_err}")
+                            self.on_unprotected(reason)
+                        except Exception as callback_error:
+                            self.logger.error(
+                                f"Error in on_unprotected callback for {sym}: {callback_error}"
+                            )
+
+                def _emergency_flatten_filled(
+                    filled_quantity: float,
+                    reason: str,
+                ) -> bool:
+                    close_side = (
+                        OrderSide.SELL if alpaca_side is OrderSide.BUY else OrderSide.BUY
+                    )
+                    try:
+                        emergency_request = MarketOrderRequest(
+                            symbol=sym,
+                            qty=filled_quantity,
+                            side=close_side,
+                            time_in_force=TimeInForce.DAY,
+                            client_order_id=f"mm-ict-emergency-{uuid4().hex[:20]}",
+                        )
+                        emergency_order = self.trading_client.submit_order(emergency_request)
+                        self.logger.critical(
+                            f"[Emergency Flatten] {sym} filled_qty={filled_quantity} "
+                            f"close_order_id={getattr(emergency_order, 'id', 'unknown')} "
+                            f"reason={reason}"
+                        )
+                        if self.order_journal is not None:
+                            self.order_journal.append(
+                                "unprotected_position_emergency_flatten_submitted",
+                                symbol=sym,
+                                entry_order_id=entry_order_id,
+                                filled_qty=filled_quantity,
+                                reason=reason,
+                                emergency_close_order=snapshot_order(
+                                    emergency_order,
+                                    role_hint="emergency_close",
+                                ),
+                            )
+                        return True
+                    except Exception as emergency_error:
+                        self.logger.critical(
+                            f"[Emergency Flatten Failed] {sym} filled_qty={filled_quantity}: "
+                            f"{emergency_error}"
+                        )
+                        return False
+
+                side_text = "buy" if alpaca_side is OrderSide.BUY else "sell"
+                self.logger.info(
+                    f"[Execution] Marketable limit IOC submitted: {side_text} {qty} {sym} "
+                    f"limit={entry_limit_price:.2f} reference={curr_price:.2f} "
+                    f"bid={quote_bid:.2f} ask={quote_ask:.2f}"
+                )
+
+                final_entry_order, entry_terminal = _wait_for_ioc_terminal(submitted_order)
+                entry_status = _status_value(final_entry_order)
+                try:
+                    filled_quantity = float(getattr(final_entry_order, "filled_qty", 0) or 0)
+                except (TypeError, ValueError):
+                    filled_quantity = float("nan")
+                try:
+                    fill_average_price = float(
+                        getattr(final_entry_order, "filled_avg_price", None)
+                    )
+                except (TypeError, ValueError):
+                    fill_average_price = float("nan")
+
+                if self.order_journal is not None:
+                    self.order_journal.append(
+                        "entry_order_finalized" if entry_terminal else "entry_order_status_uncertain",
+                        client_order_id=client_order_id,
+                        symbol=sym,
+                        entry_order=snapshot_order(
+                            final_entry_order,
+                            role_hint="entry",
+                            client_order_id=client_order_id,
+                        ),
+                        status=entry_status,
+                        filled_qty=filled_quantity if isfinite(filled_quantity) else None,
+                        filled_avg_price=fill_average_price if isfinite(fill_average_price) else None,
+                        terminal=entry_terminal,
+                    )
+
+                if not entry_terminal:
+                    reason_msg = (
+                        f"IOC entry status remains non-terminal for {sym} "
+                        f"order_id={entry_order_id}; cancellation/fill state is unresolved"
+                    )
+                    self.logger.critical(reason_msg)
+                    _append_unprotected(reason_msg)
+                    reserve_slot = True
+                elif not isfinite(filled_quantity) or filled_quantity < 0 or filled_quantity > qty:
+                    reason_msg = (
+                        f"IOC entry returned an invalid filled quantity for {sym}: "
+                        f"{getattr(final_entry_order, 'filled_qty', None)!r}"
+                    )
+                    _append_unprotected(reason_msg)
+                    reserve_slot = True
+                elif filled_quantity <= 0:
+                    self.logger.info(
+                        f"[Execution] No IOC fill for {sym}; status={entry_status}. "
+                        "No slot or risk is consumed."
+                    )
+                    if self.order_journal is not None:
+                        self.order_journal.append(
+                            "entry_order_unfilled",
+                            client_order_id=client_order_id,
+                            symbol=sym,
+                            status=entry_status,
+                            requested_qty=qty,
+                        )
+                    if dedup_tracker is not None:
+                        dedup_tracker.clear_pending(
+                            sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot
+                        )
+                    continue
+                elif not isfinite(fill_average_price) or fill_average_price <= 0:
+                    reason_msg = (
+                        f"IOC entry for {sym} filled {filled_quantity} shares without a valid "
+                        "filled average price"
+                    )
+                    _emergency_flatten_filled(filled_quantity, reason_msg)
+                    _append_unprotected(reason_msg)
+                    reserve_slot = True
+                    reservation_qty = filled_quantity
+                else:
+                    # Re-check the actual fill, not just the quote-side estimate.
+                    # A partial fill is protected for exactly its broker-reported qty.
+                    if alpaca_side is OrderSide.BUY:
+                        geometry_valid = sl_price < fill_average_price < tp_price
+                        risk_per_share = fill_average_price - sl_price
+                        reward_per_share = tp_price - fill_average_price
+                        fill_within_limit = fill_average_price <= entry_limit_price + 1e-8
+                    else:
+                        geometry_valid = tp_price < fill_average_price < sl_price
+                        risk_per_share = sl_price - fill_average_price
+                        reward_per_share = fill_average_price - tp_price
+                        fill_within_limit = fill_average_price >= entry_limit_price - 1e-8
+
+                    actual_reward_risk = (
+                        reward_per_share / risk_per_share
+                        if geometry_valid and risk_per_share > 0
+                        else float("nan")
+                    )
+                    actual_round_trip_commission = 2.0 * max(
+                        settings.commission_per_order_usd,
+                        settings.commission_per_share_usd * filled_quantity,
+                    )
+                    actual_gross_reward = filled_quantity * reward_per_share if geometry_valid else 0.0
+                    cost_gate_passed = (
+                        settings.min_gross_to_cost_multiple <= 0
+                        or actual_gross_reward
+                        >= actual_round_trip_commission * settings.min_gross_to_cost_multiple
+                    )
+
+                    invalid_fill_reason = None
+                    if not fill_within_limit:
+                        invalid_fill_reason = (
+                            f"average fill {fill_average_price:.4f} exceeded the marketable limit "
+                            f"{entry_limit_price:.2f}"
+                        )
+                    elif not geometry_valid or not isfinite(actual_reward_risk) or actual_reward_risk < 1.10:
+                        invalid_fill_reason = (
+                            f"actual fill geometry/RR invalid: entry={fill_average_price:.4f}, "
+                            f"stop={sl_price:.2f}, target={tp_price:.2f}, "
+                            f"RR={actual_reward_risk!r}"
+                        )
+                    elif not cost_gate_passed:
+                        invalid_fill_reason = (
+                            f"actual partial-fill net reward failed cost gate: "
+                            f"gross={actual_gross_reward:.4f}, "
+                            f"estimated_round_trip_cost={actual_round_trip_commission:.4f}"
+                        )
+
+                    if invalid_fill_reason is not None:
+                        _emergency_flatten_filled(filled_quantity, invalid_fill_reason)
+                        _append_unprotected(
+                            f"Filled quantity was emergency-flattened or remains under reconciliation: "
+                            f"{invalid_fill_reason}"
+                        )
+                        reserve_slot = True
+                        reservation_qty = filled_quantity
+                        reservation_price = fill_average_price
+                        reservation_risk = decision_obj.capital_at_risk * min(
+                            1.0, filled_quantity / max(float(qty), 1.0)
+                        )
+                    else:
+                        exit_side = (
+                            OrderSide.SELL if alpaca_side is OrderSide.BUY else OrderSide.BUY
+                        )
+                        oco_client_order_id = f"mm-ict-oco-{uuid4().hex[:20]}"
+                        oco_request = LimitOrderRequest(
+                            symbol=sym,
+                            qty=filled_quantity,
+                            side=exit_side,
+                            type=OrderType.LIMIT,
+                            time_in_force=TimeInForce.DAY,
+                            order_class=OrderClass.OCO,
+                            client_order_id=oco_client_order_id,
+                            take_profit=TakeProfitRequest(limit_price=round(tp_price, 2)),
+                            stop_loss=StopLossRequest(stop_price=round(sl_price, 2)),
+                        )
+                        protection_order = None
+                        protection_error = None
+                        try:
+                            protection_order = self.trading_client.submit_order(oco_request)
+                            protection_order_id = getattr(protection_order, "id", None)
+                            protection_class = getattr(protection_order, "order_class", None)
+                            protection_class_value = (
+                                protection_class.value
+                                if hasattr(protection_class, "value")
+                                else str(protection_class) if protection_class is not None else ""
+                            ).lower()
+                            protection_legs = getattr(protection_order, "legs", None) or []
+                            if (
+                                protection_class_value == "oco"
+                                and len(protection_legs) < 2
+                                and protection_order_id
+                                and hasattr(self.trading_client, "get_order_by_id")
+                            ):
+                                nested_protection = self.trading_client.get_order_by_id(
+                                    protection_order_id,
+                                    filter=GetOrderByIdRequest(nested=True),
+                                )
+                                protection_order = nested_protection
+                                protection_legs = getattr(protection_order, "legs", None) or []
+
+                            protection_verified = (
+                                protection_class_value == "oco"
+                                and isinstance(protection_legs, list)
+                                and len(protection_legs) >= 2
+                            )
+                        except Exception as protection_exception:
+                            protection_error = protection_exception
+                            protection_verified = False
+                            self.logger.error(
+                                f"[Protection] OCO submission/verification failed for {sym}: "
+                                f"{protection_exception}"
+                            )
+
+                        if protection_verified:
+                            self.logger.info(
+                                f"[Protection] OCO confirmed for {sym}: filled_qty={filled_quantity} "
+                                f"take_profit={tp_price:.2f} stop_loss={sl_price:.2f} "
+                                f"legs={len(protection_legs)}"
+                            )
+                            if self.order_journal is not None:
+                                entry_snapshot = snapshot_order(
+                                    final_entry_order,
+                                    role_hint="entry",
+                                    client_order_id=client_order_id,
+                                )
+                                protection_snapshot = snapshot_order(
+                                    protection_order,
+                                    role_hint="take_profit",
+                                    client_order_id=oco_client_order_id,
+                                )
+                                protection_child_snapshots = [
+                                    snapshot_order(leg, parent_order_id=entry_order_id)
+                                    for leg in protection_legs
+                                ]
+                                self.order_journal.append(
+                                    "protective_order_submitted",
+                                    symbol=sym,
+                                    entry_order_id=entry_order_id,
+                                    entry_order=entry_snapshot,
+                                    protective_order=protection_snapshot,
+                                    child_orders=protection_child_snapshots,
+                                    filled_qty=filled_quantity,
+                                    filled_avg_price=fill_average_price,
+                                    target_source=getattr(inst, "target_source", ""),
+                                    reward_risk=actual_reward_risk,
+                                )
+                            self.logger.info(
+                                f"ORDER PROTECTED: {sym} entry_order_id={entry_order_id} "
+                                f"entry_qty={filled_quantity} average_fill={fill_average_price:.4f} "
+                                f"exit_order_id={getattr(protection_order, 'id', 'unknown')} "
+                                f"target_source={getattr(inst, 'target_source', 'unknown')} "
+                                f"actual_RR={actual_reward_risk:.3f}"
+                            )
+                            orders_sent += 1
+                            reserve_slot = True
+                            reservation_qty = filled_quantity
+                            reservation_price = fill_average_price
+                            reservation_risk = decision_obj.capital_at_risk * min(
+                                1.0, filled_quantity / max(float(qty), 1.0)
+                            )
+                            if dedup_tracker is not None:
+                                dedup_tracker.mark_executed(
+                                    sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot
+                                )
+                        else:
+                            reason_msg = (
+                                f"OCO protection was not verified for {sym}, "
+                                f"entry_order_id={entry_order_id}, "
+                                f"protective_order_id={getattr(protection_order, 'id', None)}"
+                            )
+                            definite_oco_rejection = (
+                                protection_error is not None
+                                and is_broker_rejection(protection_error)
+                            )
+                            if definite_oco_rejection:
+                                _emergency_flatten_filled(filled_quantity, reason_msg)
+                            _append_unprotected(reason_msg)
+                            reserve_slot = True
+                            reservation_qty = filled_quantity
+                            reservation_price = fill_average_price
+                            reservation_risk = decision_obj.capital_at_risk * min(
+                                1.0, filled_quantity / max(float(qty), 1.0)
+                            )
 
                 if reserve_slot:
                     occupied_symbols.add(norm_sym)
                     slots_remaining -= 1
-                    open_risk += decision_obj.capital_at_risk
-                    free_capital = max(0.0, free_capital - qty * curr_price)
+                    open_risk += reservation_risk
+                    free_capital = max(
+                        0.0,
+                        free_capital - reservation_qty * reservation_price,
+                    )
                     if bar_time is not None and processed_signals is not None:
                         processed_signals.add((norm_sym, bar_time))
 

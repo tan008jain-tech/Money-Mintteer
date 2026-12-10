@@ -36,6 +36,93 @@ class FakeQuoteClient:
 
 
 
+class FakeExecutionTradingClient:
+    """Minimal broker fake for IOC entry and filled-quantity OCO protection tests."""
+
+    def __init__(
+        self,
+        *,
+        entry_status: str = "filled",
+        filled_qty: str | None = None,
+        filled_avg_price: str = "100.00",
+        protection_mode: str = "verified",
+    ) -> None:
+        self.entry_status = entry_status
+        self.filled_qty = filled_qty
+        self.filled_avg_price = filled_avg_price
+        self.protection_mode = protection_mode
+        self.requests = []
+        self.orders = {}
+        self.cancelled = []
+
+    def submit_order(self, request):
+        self.requests.append(request)
+        order_class = getattr(request, "order_class", None)
+        order_class_value = (
+            order_class.value if hasattr(order_class, "value") else str(order_class or "")
+        ).lower()
+
+        if len(self.requests) == 1:
+            fill_qty = self.filled_qty
+            if fill_qty is None:
+                fill_qty = str(request.qty) if self.entry_status == "filled" else "0"
+            entry = SimpleNamespace(
+                id="entry-order-1",
+                status=self.entry_status,
+                filled_qty=fill_qty,
+                filled_avg_price=self.filled_avg_price if float(fill_qty) > 0 else None,
+                order_class="simple",
+                legs=None,
+            )
+            self.orders["entry-order-1"] = entry
+            return entry
+
+        if order_class_value == "oco":
+            if self.protection_mode == "reject":
+                raise ValueError("Order rejected by broker: OCO not accepted")
+            if self.protection_mode == "unverified":
+                protection = SimpleNamespace(
+                    id="oco-order-1",
+                    status="new",
+                    order_class="oco",
+                    legs=[],
+                )
+            else:
+                protection = SimpleNamespace(
+                    id="oco-order-1",
+                    status="new",
+                    order_class="oco",
+                    legs=[
+                        SimpleNamespace(id="oco-tp-1", symbol=request.symbol, order_type="limit"),
+                        SimpleNamespace(id="oco-sl-1", symbol=request.symbol, order_type="stop"),
+                    ],
+                )
+            self.orders["oco-order-1"] = protection
+            return protection
+
+        emergency = SimpleNamespace(
+            id="emergency-close-1",
+            status="accepted",
+            filled_qty="0",
+            order_class="simple",
+            legs=None,
+        )
+        self.orders["emergency-close-1"] = emergency
+        return emergency
+
+    def get_order_by_id(self, order_id, filter=None):
+        return self.orders[order_id]
+
+    def cancel_order_by_id(self, order_id):
+        self.cancelled.append(order_id)
+        order = self.orders[order_id]
+        order.status = "canceled"
+        return order
+
+
+
+
+
 def test_open_order_reconciliation_fails_closed_on_missing_symbol() -> None:
     logger = logging.getLogger("missing_open_order_symbol")
     client = SimpleNamespace(
@@ -52,7 +139,7 @@ def test_open_order_reconciliation_fails_closed_on_missing_symbol() -> None:
 def test_ict_instruction_capacity_block_recoverability(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("MAX_PORTFOLIO_RISK_PCT", "3")
     logger = logging.getLogger("test")
-    client = type("FakeClient", (), {"submit_order": lambda self, req: type("Ord", (), {"order_class": "bracket", "legs": [1, 2], "id": "123"})()})()
+    client = FakeExecutionTradingClient()
     pm = LivePortfolioManager(client, logger, stock_client=FakeQuoteClient({"AAPL": 100.0}))
     settings = Settings()
 
@@ -141,7 +228,7 @@ def test_run_cycle_uses_ict_exclusively_despite_legacy_strategy(monkeypatch: pyt
 
 def test_ict_ambiguous_submission_accepted() -> None:
     logger = logging.getLogger("test")
-    client = type("FakeClient", (), {"submit_order": lambda self, req: type("Ord", (), {"order_class": "bracket", "legs": [1, 2], "id": "123"})()})()
+    client = FakeExecutionTradingClient()
     pm = LivePortfolioManager(client, logger, stock_client=FakeQuoteClient({"AAPL": 100.0}))
     settings = Settings()
     tracker = ICTDeduplicationTracker()
@@ -1101,3 +1188,127 @@ def test_ict_signal_score_floor_rejects_weak_setup_before_quote_request() -> Non
     # deliberately stale quote then fails closed, so no order is submitted.
     assert sent_strong == 0
     assert quote_client.calls == 1
+
+
+
+def test_ict_marketable_limit_ioc_partial_fill_gets_oco_for_actual_quantity() -> None:
+    from alpaca.trading.requests import LimitOrderRequest
+    from alpaca.trading.enums import OrderClass, OrderSide, TimeInForce
+
+    client = FakeExecutionTradingClient(
+        entry_status="canceled",
+        filled_qty="2",
+        filled_avg_price="100.00",
+    )
+    pm = LivePortfolioManager(
+        client,
+        logging.getLogger("ict_partial_fill_oco"),
+        stock_client=FakeQuoteClient({"AAPL": 100.0}),
+    )
+    inst = ICTExecutionInstruction(
+        symbol="AAPL",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_price=98.0,
+        target_price=105.0,
+        risk_pts=2.0,
+        timestamp=datetime.now(timezone.utc),
+        timestamp_ns=9001,
+        zone_type="disp_fvg",
+        score=4.0,
+        zone_top=101.0,
+        zone_bot=99.0,
+        reason="partial fill test",
+    )
+
+    sent = pm.submit_ict_instructions([inst], set(), 100_000.0, Settings())
+
+    assert sent == 1
+    assert len(client.requests) == 2
+    entry_request, protection_request = client.requests
+    assert isinstance(entry_request, LimitOrderRequest)
+    assert entry_request.side is OrderSide.BUY
+    assert entry_request.time_in_force is TimeInForce.IOC
+    assert entry_request.limit_price == pytest.approx(100.01)
+    assert protection_request.order_class is OrderClass.OCO
+    assert protection_request.time_in_force is TimeInForce.DAY
+    assert protection_request.side is OrderSide.SELL
+    assert float(protection_request.qty) == pytest.approx(2.0)
+    assert protection_request.take_profit.limit_price == pytest.approx(105.0)
+    assert protection_request.stop_loss.stop_price == pytest.approx(98.0)
+
+
+def test_ict_ioc_zero_fill_does_not_consume_slot_or_submit_exits() -> None:
+    client = FakeExecutionTradingClient(entry_status="canceled", filled_qty="0")
+    tracker = ICTDeduplicationTracker()
+    pm = LivePortfolioManager(
+        client,
+        logging.getLogger("ict_ioc_no_fill"),
+        stock_client=FakeQuoteClient({"AAPL": 100.0}),
+    )
+    inst = ICTExecutionInstruction(
+        symbol="AAPL",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_price=98.0,
+        target_price=105.0,
+        risk_pts=2.0,
+        timestamp=datetime.now(timezone.utc),
+        timestamp_ns=9002,
+        zone_type="disp_fvg",
+        score=4.0,
+        zone_top=101.0,
+        zone_bot=99.0,
+        reason="no fill test",
+    )
+
+    sent = pm.submit_ict_instructions(
+        [inst],
+        set(),
+        100_000.0,
+        Settings(),
+        dedup_tracker=tracker,
+    )
+
+    assert sent == 0
+    assert len(client.requests) == 1
+    assert not tracker.is_pending("AAPL", "bull", "disp_fvg", 101.0, 99.0)
+    assert not tracker.is_executed("AAPL", "bull", "disp_fvg", 101.0, 99.0)
+
+
+def test_ict_oco_rejection_triggers_emergency_flatten_for_filled_quantity() -> None:
+    from alpaca.trading.requests import MarketOrderRequest
+
+    client = FakeExecutionTradingClient(protection_mode="reject")
+    unprotected_reasons = []
+    pm = LivePortfolioManager(
+        client,
+        logging.getLogger("ict_oco_rejection"),
+        stock_client=FakeQuoteClient({"AAPL": 100.0}),
+        on_unprotected=unprotected_reasons.append,
+    )
+    inst = ICTExecutionInstruction(
+        symbol="AAPL",
+        side=Side.BUY,
+        entry_price=100.0,
+        stop_price=98.0,
+        target_price=105.0,
+        risk_pts=2.0,
+        timestamp=datetime.now(timezone.utc),
+        timestamp_ns=9003,
+        zone_type="disp_fvg",
+        score=4.0,
+        zone_top=101.0,
+        zone_bot=99.0,
+        reason="OCO rejection test",
+    )
+
+    sent = pm.submit_ict_instructions([inst], set(), 100_000.0, Settings())
+
+    assert sent == 0
+    assert len(client.requests) == 3
+    assert isinstance(client.requests[0], LimitOrderRequest)
+    assert isinstance(client.requests[1], LimitOrderRequest)
+    assert isinstance(client.requests[2], MarketOrderRequest)
+    assert float(client.requests[2].qty) == pytest.approx(float(client.requests[0].qty))
+    assert unprotected_reasons
