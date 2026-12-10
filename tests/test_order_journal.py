@@ -470,6 +470,7 @@ def test_ict_submission_persists_intent_and_broker_parent_child_ids(tmp_path, mo
     assert [event["event_type"] for event in events] == [
         "entry_intent",
         "entry_order_finalized",
+        "protective_order_intent",
         "protective_order_submitted",
     ]
     assert events[0]["client_order_id"] == broker.request.client_order_id

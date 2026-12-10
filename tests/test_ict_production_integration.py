@@ -1335,6 +1335,8 @@ def test_ict_oco_rejection_triggers_emergency_flatten_for_filled_quantity() -> N
 
 
 def test_ict_entry_cooldown_blocks_after_three_estimated_net_losses(tmp_path):
+    from money_mintter.core.order_journal import OrderLifecycleJournal
+
     now = datetime.now(timezone.utc)
     journal = OrderLifecycleJournal(tmp_path / "loss-streak.jsonl")
     for index, closed_at in enumerate(
