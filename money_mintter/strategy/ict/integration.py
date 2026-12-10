@@ -255,6 +255,9 @@ def generate_production_ict_signals(
                 continue
             ds5, de5 = adapter_result.dr5[d]
             liq = get_liquidity_levels(adapter_result.b5, adapter_result.dr5, d, adapter_result.all_dates)
+            htf_levels = _previous_session_higher_timeframe_levels(adapter_result, d)
+            if htf_levels:
+                liq = sorted([*liq, *htf_levels], key=lambda level: level[0])
 
             # Reproduce upstream production data boundary b5[:de5]
             raw_entries = gen_sweep_entries_enriched(
@@ -365,6 +368,11 @@ def generate_production_ict_signals(
                 )
 
     if diagnostics is not None:
+        diagnostics["higher_timeframes_available"] = adapter_result.higher_timeframes_available
+        diagnostics["higher_timeframe_daily_bars"] = len(adapter_result.daily)
+        diagnostics["higher_timeframe_4h_bars"] = len(adapter_result.four_hour)
+        diagnostics["higher_timeframe_1h_bars"] = len(adapter_result.one_hour)
+        diagnostics["higher_timeframe_liquidity_levels"] = len(htf_levels) if target_dates else 0
         diagnostics["raw_entries_count"] = raw_entries_count
         diagnostics["entry_mode_passes_count"] = entry_mode_passes_count
         diagnostics["expired_signal_count"] = expired_signal_count

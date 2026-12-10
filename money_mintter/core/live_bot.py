@@ -830,11 +830,23 @@ class MarketScanner:
                         self.ict_errors += 1
                         self.logger.error(f"[ICT Pipeline] symbol={clean_symbol} acquisition=failure error={acq_result.error_message}")
                         continue
+                    if not acq_result.higher_timeframes_success:
+                        self.ict_errors += 1
+                        self.logger.error(
+                            f"[ICT Pipeline] symbol={clean_symbol} required 1H/4H/Daily SIP context unavailable; "
+                            "rejecting symbol analysis."
+                        )
+                        continue
                     self.ict_acquisition_successes += 1
 
                     diag = {}
                     adapter_res, instructions = generate_production_ict_signals(
                         acq_result, now_utc, dedup_tracker=dedup, _allow_historical_evaluation=False, diagnostics=diag
+                    )
+                    self.logger.info(
+                        f"[ICT HTF Context] symbol={clean_symbol} feed={adapter_res.feed.upper()} "
+                        f"Daily={len(adapter_res.daily)} 4H={len(adapter_res.four_hour)} "
+                        f"1H={len(adapter_res.one_hour)} 15M={len(adapter_res.b15)}"
                     )
 
                     if not adapter_res.b1 or not adapter_res.b5:

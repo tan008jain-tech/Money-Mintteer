@@ -682,7 +682,7 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates=8, **kwargs: [type("C", (), {"symbol": "AAPL"})(), type("C", (), {"symbol": "MSFT"})()])
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda s, n: (True, "Open"))
 
-    def mock_fetch(client, sym, start, end, feed="iex"):
+    def mock_fetch(client, sym, start, end, feed="iex", **kwargs):
         if sym == "AAPL":
             b1 = [type("C", (), {"timestamp": datetime.now(timezone.utc) - timedelta(minutes=i), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1000, "symbol": "AAPL"})() for i in range(500)]
             b5 = [type("C", (), {"timestamp": datetime.now(timezone.utc) - timedelta(minutes=i*5), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 5000, "symbol": "AAPL"})() for i in range(200)]
@@ -734,7 +734,7 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     # Mock fetch_ict_market_data to raise ConnectivityError
     monkeypatch.setattr(
         "money_mintter.core.live_bot.fetch_ict_market_data",
-        lambda client, sym, start, end, feed="iex": (_ for _ in ()).throw(ConnectivityError("conn fail")),
+        lambda client, sym, start, end, feed="iex", **kwargs: (_ for _ in ()).throw(ConnectivityError("conn fail")),
     )
     monkeypatch.setattr(bot.scanner, "scan_universe", lambda now, locked, dedup_tracker=None: ((), []))
     bot.scanner.ict_attempts = 1

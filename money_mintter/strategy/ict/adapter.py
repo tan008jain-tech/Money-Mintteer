@@ -171,6 +171,60 @@ def build_dr(bars: tuple[dict[str, Any], ...]) -> dict[dt_date, tuple[int, int]]
     return {d: (indices[0], indices[1]) for d, indices in dr.items()}
 
 
+
+def _previous_session_higher_timeframe_levels(
+    adapter_result: ICTAdapterResult,
+    current_trading_date: dt_date,
+) -> list[tuple[float, str]]:
+    """Build conservative HTF liquidity references using prior sessions only.
+
+    Current-session HTF candles are deliberately excluded. The production
+    V106 call evaluates multiple same-session entry timestamps in one pass,
+    so using a partially completed current-session HTF bar could leak future
+    information into earlier signals from that same session.
+    """
+    levels: list[tuple[float, str]] = []
+
+    prior_daily = [
+        bar for bar in adapter_result.daily
+        if isinstance(bar.get("date"), dt_date) and bar["date"] < current_trading_date
+    ][-5:]
+    for bar in prior_daily:
+        levels.append((float(bar["high"]), "daily_high"))
+        levels.append((float(bar["low"]), "daily_low"))
+
+    def add_swing_levels(
+        bars: Sequence[dict[str, Any]],
+        *,
+        lookback: int,
+        prefix: str,
+    ) -> None:
+        prior = [
+            bar for bar in bars
+            if isinstance(bar.get("date"), dt_date) and bar["date"] < current_trading_date
+        ][-lookback:]
+        if len(prior) < 3:
+            return
+        highs = [float(bar["high"]) for bar in prior]
+        lows = [float(bar["low"]) for bar in prior]
+        for index in range(1, len(prior) - 1):
+            if highs[index] > highs[index - 1] and highs[index] > highs[index + 1]:
+                levels.append((highs[index], f"{prefix}_swing_high"))
+            if lows[index] < lows[index - 1] and lows[index] < lows[index + 1]:
+                levels.append((lows[index], f"{prefix}_swing_low"))
+        # Retain broad structure even when recent data has no three-bar pivot.
+        levels.append((max(highs), f"{prefix}_range_high"))
+        levels.append((min(lows), f"{prefix}_range_low"))
+
+    add_swing_levels(adapter_result.four_hour, lookback=20, prefix="4h")
+    add_swing_levels(adapter_result.one_hour, lookback=30, prefix="1h")
+
+    unique: dict[tuple[float, str], None] = {}
+    for price, tag in levels:
+        if isfinite(price) and price > 0:
+            unique[(round(price, 4), tag)] = None
+    return sorted(unique, key=lambda item: item[0])
+
 def adapt_market_data(
     acquisition_result: ICTAcquisitionResult,
     as_of: datetime,
