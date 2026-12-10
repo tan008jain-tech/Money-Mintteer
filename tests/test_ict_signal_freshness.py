@@ -68,7 +68,7 @@ def _instruction(
         timestamp=timestamp,
         timestamp_ns=1_000_000,
         zone_type="disp_fvg",
-        score=1,
+        score=4,
         zone_top=zone_top,
         zone_bot=zone_bot,
         reason="signal_freshness_test",

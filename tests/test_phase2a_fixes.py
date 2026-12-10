@@ -107,7 +107,7 @@ def test_fix_a_slot_starvation_and_filtering(monkeypatch: pytest.MonkeyPatch) ->
         timestamp=now,
         timestamp_ns=3,
         zone_type="disp_fvg",
-        score=1.2,
+        score=4
         zone_top=152.0,
         zone_bot=148.0,
         reason="pending_dup",
@@ -126,7 +126,7 @@ def test_fix_a_slot_starvation_and_filtering(monkeypatch: pytest.MonkeyPatch) ->
         timestamp=now,
         timestamp_ns=35,
         zone_type="disp_fvg",
-        score=1.4,
+        score=4
         zone_top=172.0,
         zone_bot=168.0,
         reason="executed_dup",
@@ -145,7 +145,7 @@ def test_fix_a_slot_starvation_and_filtering(monkeypatch: pytest.MonkeyPatch) ->
         timestamp=now,
         timestamp_ns=4,
         zone_type="disp_fvg",
-        score=1.3,
+        score=4
         zone_top=182.0,
         zone_bot=178.0,
         reason="processed",
@@ -164,7 +164,7 @@ def test_fix_a_slot_starvation_and_filtering(monkeypatch: pytest.MonkeyPatch) ->
         timestamp=now,
         timestamp_ns=5,
         zone_type="disp_fvg",
-        score=1.5,
+        score=6
         zone_top=252.0,
         zone_bot=248.0,
         reason="tsla",
@@ -180,7 +180,7 @@ def test_fix_a_slot_starvation_and_filtering(monkeypatch: pytest.MonkeyPatch) ->
         timestamp=now,
         timestamp_ns=6,
         zone_type="disp_fvg",
-        score=1.8,
+        score=5
         zone_top=305.0,
         zone_bot=295.0,
         reason="nvda",
@@ -196,7 +196,7 @@ def test_fix_a_slot_starvation_and_filtering(monkeypatch: pytest.MonkeyPatch) ->
         timestamp=now,
         timestamp_ns=7,
         zone_type="disp_fvg",
-        score=1.6,
+        score=4
         zone_top=405.0,
         zone_bot=395.0,
         reason="meta",
