@@ -340,7 +340,7 @@ class MarketScanner:
     """Object-oriented Market Screener modeled after Freqtrade DataProvider / Lumibot Scanners.
     Responsible for global universe ingestion, session filtering, and candidate scoring.
     """
-    def __init__(self, global_universe: list[str], stock_client: StockHistoricalDataClient, logger: logging.Logger, data_feed: DataFeed = DataFeed.IEX) -> None:
+    def __init__(self, global_universe: list[str], stock_client: StockHistoricalDataClient, logger: logging.Logger, data_feed: DataFeed = DataFeed.SIP) -> None:
         self.global_universe = global_universe
         self.stock_client = stock_client
         self.logger = logger
@@ -2323,12 +2323,15 @@ class LiveMarketBot:
         load_dotenv()
         self.logger = self.setup_logging()
         self.settings = Settings()
+        historical_feed = self.settings.alpaca_historical_feed.strip().lower()
         realtime_feed = self.settings.alpaca_realtime_feed.strip().lower()
-        if realtime_feed != "iex":
+        fallback_enabled = self.settings.alpaca_allow_historical_feed_fallback
+        if historical_feed != "sip" or realtime_feed != "sip" or fallback_enabled:
             message = (
-                "Production realtime feed policy requires IEX; "
-                f"ALPACA_REALTIME_FEED is configured as {realtime_feed!r}. "
-                "Layer 4, ICT acquisition, and execution reference quotes must use IEX."
+                "SIP-only production data policy requires ALPACA_HISTORICAL_FEED=sip, "
+                "ALPACA_REALTIME_FEED=sip and ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK=false; "
+                f"received historical={historical_feed!r}, realtime={realtime_feed!r}, "
+                f"historical_cross_feed_fallback={fallback_enabled}."
             )
             self.logger.critical(f"[Data Feed Policy] {message}")
             raise ValueError(message)
@@ -2391,18 +2394,12 @@ class LiveMarketBot:
         self.global_universe = self._cached_universe
 
         realtime_feed = self.settings.alpaca_realtime_feed.strip().lower()
-        data_feed_enum = DataFeed.SIP if realtime_feed == "sip" else DataFeed.IEX
+        data_feed_enum = DataFeed.SIP
         self.logger.info(
             f"[Data Feed Policy] historical_suitability={self.settings.alpaca_historical_feed.upper()} "
             f"realtime_scanning={realtime_feed.upper()} "
             f"historical_cross_feed_fallback={self.settings.alpaca_allow_historical_feed_fallback}"
         )
-        if data_feed_enum == DataFeed.IEX:
-            self.logger.warning(
-                "IEX feed carries only a fraction of market volume; relative volume confirmation is unreliable. "
-                "Layer 4 and ICT use IEX for timely intraday data; Layer 2 historical suitability "
-                "uses the separately configured historical feed."
-            )
         self.scanner = MarketScanner(self.global_universe, self.stock_client, self.logger, data_feed=data_feed_enum)
         self.ict_dedup_tracker = ICTDeduplicationTracker()
         self.kill_switch = KillSwitch(

@@ -53,7 +53,7 @@ def run_ict_integration(
     """
     Run single-symbol ICT integration in a strictly controlled, thread-safe (via RLock),
     state-isolated manner. Produces diagnostic-only signals.
-    Consumes validated ICTAcquisitionResult (rejecting non-IEX or invalid data).
+    Consumes validated single-feed ICTAcquisitionResult for diagnostic analysis.
     """
     adapter_result = adapt_market_data(
         acquisition_result=acquisition_result,
@@ -201,7 +201,7 @@ def generate_production_ict_signals(
 ) -> tuple[ICTAdapterResult, tuple[ICTExecutionInstruction, ...]]:
     """
     Run production ICT signal generation bridge:
-    - Adapts IEX market data with lookahead protection.
+    - Adapts SIP market data with lookahead protection.
     - Resolves current session using bar_trading_date semantics (fails closed if unresolvable in production; historical evaluation restricted to testing via evaluation_dates and _allow_historical_evaluation).
     - Computes liquidity levels using get_liquidity_levels().
     - Calls gen_sweep_entries_enriched() ONCE per session with b5[:de5] boundary.
@@ -216,9 +216,9 @@ def generate_production_ict_signals(
     acquisition_feed = str(
         getattr(acquisition_result.feed, "value", acquisition_result.feed)
     ).strip().lower()
-    if acquisition_feed != "iex":
+    if acquisition_feed != "sip":
         raise ValueError(
-            "Production ICT requires IEX acquisition data; "
+            "Production ICT requires SIP acquisition data; "
             f"received feed={acquisition_feed!r}."
         )
 

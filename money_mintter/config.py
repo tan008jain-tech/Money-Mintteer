@@ -126,15 +126,16 @@ class Settings:
         default_factory=lambda: _env_float("PAPER_COMMISSION_BPS", 2.0)
     )
 
-    # Legacy single-feed setting retained for older local .env files.
+    # Legacy single-feed setting retained for compatibility; production uses
+    # the explicit historical and realtime settings below.
     alpaca_data_feed: str = field(
-        default_factory=lambda: _env_text("ALPACA_DATA_FEED", "iex")
+        default_factory=lambda: _env_text("ALPACA_DATA_FEED", "sip")
     )
     alpaca_historical_feed: str = field(
         default_factory=lambda: _env_text("ALPACA_HISTORICAL_FEED", "sip")
     )
     alpaca_realtime_feed: str = field(
-        default_factory=lambda: _env_text("ALPACA_REALTIME_FEED", _env_text("ALPACA_DATA_FEED", "iex"))
+        default_factory=lambda: _env_text("ALPACA_REALTIME_FEED", "sip")
     )
     alpaca_allow_historical_feed_fallback: bool = field(
         default_factory=lambda: _env_bool(

@@ -25,6 +25,10 @@ def test_settings_keep_existing_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
         "MAX_PORTFOLIO_RISK_PCT",
         "PAPER_SLIPPAGE_BPS",
         "PAPER_COMMISSION_BPS",
+        "ALPACA_DATA_FEED",
+        "ALPACA_HISTORICAL_FEED",
+        "ALPACA_REALTIME_FEED",
+        "ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK",
     ):
         monkeypatch.delenv(key, raising=False)
 
@@ -37,6 +41,10 @@ def test_settings_keep_existing_defaults(monkeypatch: pytest.MonkeyPatch) -> Non
     assert settings.quote_max_age_seconds == 10.0
     assert settings.quote_max_future_skew_seconds == 2.0
     assert settings.max_execution_price_deviation_pct == 0.01
+    assert settings.alpaca_data_feed.lower() == "sip"
+    assert settings.alpaca_historical_feed.lower() == "sip"
+    assert settings.alpaca_realtime_feed.lower() == "sip"
+    assert settings.alpaca_allow_historical_feed_fallback is False
 
 
 def test_settings_read_percent_values_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -817,6 +825,7 @@ def test_history_window_and_data_feed_requests(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_alpaca_data_feed_settings_parsing(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ALPACA_REALTIME_FEED", raising=False)
     monkeypatch.setenv("ALPACA_DATA_FEED", "SIP")
     s1 = Settings()
     assert s1.alpaca_data_feed == "SIP"
@@ -824,16 +833,42 @@ def test_alpaca_data_feed_settings_parsing(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.setenv("ALPACA_DATA_FEED", "iex")
     s2 = Settings()
     assert s2.alpaca_data_feed == "iex"
+    assert s2.alpaca_realtime_feed == "sip"  # legacy IEX cannot downgrade production realtime data
 
     monkeypatch.setenv("ALPACA_DATA_FEED", "invalid_feed")
     with pytest.raises(ValueError, match="ALPACA_DATA_FEED"):
         Settings()
 
 
-def test_iex_startup_warning(caplog: pytest.LogCaptureFixture) -> None:
+def test_sip_startup_policy_selects_sip_without_iex_warning(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.setenv("ALPACA_HISTORICAL_FEED", "sip")
+    monkeypatch.setenv("ALPACA_REALTIME_FEED", "sip")
+    monkeypatch.setenv("ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK", "false")
     with caplog.at_level(logging.WARNING):
+        bot = LiveMarketBot()
+    assert bot.scanner.data_feed is DataFeed.SIP
+    assert not any("IEX feed carries only a fraction" in record.message for record in caplog.records)
+
+
+@pytest.mark.parametrize(
+    ("setting", "value"),
+    [
+        ("ALPACA_REALTIME_FEED", "iex"),
+        ("ALPACA_HISTORICAL_FEED", "iex"),
+        ("ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK", "true"),
+    ],
+)
+def test_live_market_bot_rejects_non_sip_production_feed_policy(
+    monkeypatch: pytest.MonkeyPatch, setting: str, value: str
+) -> None:
+    monkeypatch.setenv("ALPACA_HISTORICAL_FEED", "sip")
+    monkeypatch.setenv("ALPACA_REALTIME_FEED", "sip")
+    monkeypatch.setenv("ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK", "false")
+    monkeypatch.setenv(setting, value)
+    with pytest.raises(ValueError, match="SIP-only production data policy"):
         LiveMarketBot()
-    assert any("IEX feed carries only a fraction of market volume" in record.message for record in caplog.records)
 
 
 def test_mm_log_dir_isolation(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:

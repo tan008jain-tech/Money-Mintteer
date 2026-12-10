@@ -21,7 +21,7 @@ class MockBar:
         self.volume = volume
 
 
-def test_default_iex_feed_and_identical_requests(monkeypatch) -> None:
+def test_default_sip_feed_and_identical_requests(monkeypatch) -> None:
     from zoneinfo import ZoneInfo
     client = MagicMock()
 
@@ -54,7 +54,7 @@ def test_default_iex_feed_and_identical_requests(monkeypatch) -> None:
 
     assert result.b1_success is True
     assert result.b5_success is True
-    assert result.feed == "iex"
+    assert result.feed == "sip"
 
     calls = client.get_stock_bars.call_args_list
     assert len(calls) == 2
@@ -74,8 +74,8 @@ def test_default_iex_feed_and_identical_requests(monkeypatch) -> None:
     assert req1.end == end_utc
     assert req2.end == end_utc
 
-    assert req1.feed == DataFeed.IEX
-    assert req2.feed == DataFeed.IEX
+    assert req1.feed == DataFeed.SIP
+    assert req2.feed == DataFeed.SIP
 
 
 def test_naive_timestamp_rejected() -> None:
@@ -177,7 +177,7 @@ def test_integration_compatibility_with_iex_result(monkeypatch) -> None:
     resp_b5 = MagicMock(data={"AAPL": b5_bars}, next_page_token=None)
     client.get_stock_bars.side_effect = [resp_b1, resp_b5]
 
-    result = fetch_ict_market_data(client, "AAPL", start, end)
+    result = fetch_ict_market_data(client, "AAPL", start, end, feed="iex")
     assert result.b1_success and result.b5_success
     assert result.feed == "iex"
 

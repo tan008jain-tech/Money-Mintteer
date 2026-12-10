@@ -37,7 +37,7 @@ def test_ict_integration_adapter_and_generation() -> None:
         symbol="AAPL",
         b1_candles=tuple(b1_list),
         b5_candles=tuple(b5_list),
-        feed="iex",
+        feed="sip",
         b1_success=True,
         b5_success=True,
     )
@@ -52,7 +52,7 @@ def test_ict_integration_adapter_and_generation() -> None:
     )
 
     assert adapter_res.symbol == "AAPL"
-    assert adapter_res.feed == "iex"
+    assert adapter_res.feed == "sip"
     assert len(adapter_res.b5) == 12
     for sig in signals:
         assert sig.symbol == "AAPL"
@@ -73,7 +73,7 @@ def test_ict_integration_state_restoration_success(monkeypatch: pytest.MonkeyPat
         symbol="SPY",
         b1_candles=tuple(b1_list),
         b5_candles=tuple(b5_list),
-        feed="iex",
+        feed="sip",
         b1_success=True,
         b5_success=True,
     )
@@ -99,7 +99,7 @@ def test_ict_integration_state_restoration_exception(monkeypatch: pytest.MonkeyP
         symbol="MSFT",
         b1_candles=tuple(b1_list),
         b5_candles=tuple(b5_list),
-        feed="iex",
+        feed="sip",
         b1_success=True,
         b5_success=True,
     )
@@ -127,8 +127,8 @@ def test_ict_integration_sequential_symbols() -> None:
     b1_spy = [Candle(symbol="SPY", timestamp=t_start + timedelta(minutes=i), open=500.0, high=501.0, low=499.0, close=500.5, volume=1000.0) for i in range(10)]
     b5_spy = [Candle(symbol="SPY", timestamp=t_start + timedelta(minutes=i*5), open=500.0, high=502.0, low=498.0, close=501.0, volume=5000.0) for i in range(2)]
 
-    acq_aapl = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_aapl), b5_candles=tuple(b5_aapl), feed="iex", b1_success=True, b5_success=True)
-    acq_spy = _create_verified_acquisition_result(symbol="SPY", b1_candles=tuple(b1_spy), b5_candles=tuple(b5_spy), feed="iex", b1_success=True, b5_success=True)
+    acq_aapl = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_aapl), b5_candles=tuple(b5_aapl), feed="sip", b1_success=True, b5_success=True)
+    acq_spy = _create_verified_acquisition_result(symbol="SPY", b1_candles=tuple(b1_spy), b5_candles=tuple(b5_spy), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 14, 0, tzinfo=tz_utc)
 
@@ -169,7 +169,7 @@ def test_ict_integration_mock_signal_mapping(monkeypatch: pytest.MonkeyPatch) ->
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="TSLA", timestamp=t_start + timedelta(minutes=i), open=200.0, high=201.0, low=199.0, close=200.5, volume=1000.0) for i in range(5)]
     b5_list = [Candle(symbol="TSLA", timestamp=t_start + timedelta(minutes=i*5), open=200.0, high=202.0, low=198.0, close=201.0, volume=5000.0) for i in range(1)]
-    acq = _create_verified_acquisition_result(symbol="TSLA", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="TSLA", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 14, 0, tzinfo=tz_utc)
 
@@ -202,7 +202,7 @@ def test_ict_diagnostic_signal_immutability_and_non_executable() -> None:
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="GOOG", timestamp=t_start + timedelta(minutes=i), open=150.0, high=151.0, low=149.0, close=150.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="GOOG", timestamp=t_start + timedelta(minutes=i*5), open=150.0, high=152.0, low=148.0, close=151.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="GOOG", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="GOOG", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 14, 0, tzinfo=tz_utc)
     _, signals = run_ict_integration(acq, as_of, [dt_date(2026, 6, 2)])
@@ -211,6 +211,25 @@ def test_ict_diagnostic_signal_immutability_and_non_executable() -> None:
         assert sig.is_diagnostic is True
         with pytest.raises(Exception):
             sig.symbol = "EXCHANGE_ORDER"
+
+
+def test_production_ict_rejects_iex_feed() -> None:
+    as_of = datetime(2026, 6, 2, 15, 0, tzinfo=timezone.utc)
+    acquisition = _create_verified_acquisition_result(
+        symbol="AAPL",
+        b1_candles=(),
+        b5_candles=(),
+        feed="iex",
+        b1_success=True,
+        b5_success=True,
+    )
+    with pytest.raises(ValueError, match="requires SIP acquisition data"):
+        generate_production_ict_signals(
+            acquisition,
+            as_of,
+            evaluation_dates=[dt_date(2026, 6, 2)],
+            _allow_historical_evaluation=True,
+        )
 
 
 def test_generate_production_ict_signals_execution(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -259,7 +278,7 @@ def test_generate_production_ict_signals_execution(monkeypatch: pytest.MonkeyPat
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i*5), open=100.0, high=102.0, low=98.0, close=101.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 15, 0, tzinfo=tz_utc)
     adapter_res, instructions = generate_production_ict_signals(acq, as_of, [dt_date(2026, 6, 2)], _allow_historical_evaluation=True)
@@ -369,7 +388,7 @@ def test_production_signal_generation_enforces_confirmation_expiry(
         symbol="AAPL",
         b1_candles=b1,
         b5_candles=b5,
-        feed="iex",
+        feed="sip",
         b1_success=True,
         b5_success=True,
     )
@@ -443,7 +462,7 @@ def test_production_ict_ifvg_time_restriction(monkeypatch: pytest.MonkeyPatch) -
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="MSFT", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="MSFT", timestamp=t_start + timedelta(minutes=i*5), open=100.0, high=102.0, low=98.0, close=101.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="MSFT", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="MSFT", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 16, 0, tzinfo=tz_utc)
     _, instructions = generate_production_ict_signals(acq, as_of, [dt_date(2026, 6, 2)], _allow_historical_evaluation=True)
@@ -484,7 +503,7 @@ def test_persistent_deduplication_tracker(monkeypatch: pytest.MonkeyPatch) -> No
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i*5), open=100.0, high=102.0, low=98.0, close=101.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 15, 0, tzinfo=tz_utc)
     tracker = ICTDeduplicationTracker()
@@ -533,7 +552,7 @@ def test_deduplication_lifecycle_executed_zone(monkeypatch: pytest.MonkeyPatch) 
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i*5), open=100.0, high=102.0, low=98.0, close=101.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 15, 0, tzinfo=tz_utc)
     tracker = ICTDeduplicationTracker()
@@ -578,7 +597,7 @@ def test_no_global_nq_mutation(monkeypatch: pytest.MonkeyPatch) -> None:
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i*5), open=100.0, high=102.0, low=98.0, close=101.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 15, 0, tzinfo=tz_utc)
     generate_production_ict_signals(acq, as_of, [dt_date(2026, 6, 2)], _allow_historical_evaluation=True)
@@ -592,7 +611,7 @@ def test_current_session_resolution_and_fail_closed() -> None:
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i*5), open=100.0, high=102.0, low=98.0, close=101.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 5, 15, 0, tzinfo=tz_utc)
     with pytest.raises(ValueError, match="Current session date .* cannot be resolved or validated"):
@@ -604,7 +623,7 @@ def test_production_historical_override_rejection() -> None:
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)
     b1_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i), open=100.0, high=101.0, low=99.0, close=100.5, volume=1000.0) for i in range(10)]
     b5_list = [Candle(symbol="AAPL", timestamp=t_start + timedelta(minutes=i*5), open=100.0, high=102.0, low=98.0, close=101.0, volume=5000.0) for i in range(2)]
-    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="iex", b1_success=True, b5_success=True)
+    acq = _create_verified_acquisition_result(symbol="AAPL", b1_candles=tuple(b1_list), b5_candles=tuple(b5_list), feed="sip", b1_success=True, b5_success=True)
 
     as_of = datetime(2026, 6, 2, 15, 0, tzinfo=tz_utc)
     with pytest.raises(ValueError, match="Historical multi-date evaluation .* restricted to testing-only"):

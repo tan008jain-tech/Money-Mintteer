@@ -80,13 +80,13 @@ The active configuration deliberately separates historical suitability data from
 | Setting | Current default | Purpose |
 |---|---|---|
 | `ALPACA_HISTORICAL_FEED` | `sip` | Layer 2 historical daily-bar suitability |
-| `ALPACA_REALTIME_FEED` | `iex` | Layer 4 intraday scanning, ICT acquisition and execution reference quotes |
-| `ALPACA_DATA_FEED` | `iex` | Legacy compatibility setting |
-| `ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK` | `false` | Prevents silent cross-feed substitution |
+| `ALPACA_REALTIME_FEED` | `sip` | Layer 4 scanning, ICT acquisition and execution reference quotes |
+| `ALPACA_DATA_FEED` | `sip` | Deprecated legacy compatibility setting; not used to select production feeds |
+| `ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK` | `false` | Cross-feed fallback is prohibited in production |
 
-Layer 2 historical requests end at least 15 minutes before the current time. The requested and actual feed provenance is recorded, and caches from incompatible feed policies are not silently reused. SIP availability depends on the Alpaca account's data entitlements. If the configured feed cannot be accessed, investigate the API response and cache compatibility rather than silently changing feeds.
+Layer 2 historical requests end at least 15 minutes before the current time. Layer 2, Layer 4, ICT acquisition and execution quote retrieval must all use SIP. Requested and actual feed provenance is recorded, and caches from incompatible feed policies are not silently reused. SIP availability depends on the Alpaca account's data entitlements. If SIP cannot be accessed, the system must fail closed rather than downgrade to IEX.
 
-The live runtime currently requires `ALPACA_REALTIME_FEED=iex`; configuring another real-time feed causes startup to fail. IEX represents only part of consolidated US-market activity, so IEX volume should not be interpreted as total-market volume.
+The live runtime requires both `ALPACA_HISTORICAL_FEED=sip` and `ALPACA_REALTIME_FEED=sip`, with `ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK=false`. Any other production feed configuration causes startup to fail.
 
 ---
 
@@ -196,9 +196,9 @@ The application also accepts the legacy `APCA_API_KEY` and `APCA_API_SECRET` nam
 Keep the data-feed settings in `.env` at their documented defaults unless you have verified a deliberate reason to change them:
 
 ~~~dotenv
-ALPACA_DATA_FEED=iex
+ALPACA_DATA_FEED=sip
 ALPACA_HISTORICAL_FEED=sip
-ALPACA_REALTIME_FEED=iex
+ALPACA_REALTIME_FEED=sip
 ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK=false
 ~~~
 
@@ -242,7 +242,7 @@ Before launching:
 1. Confirm `MM_TRADING_MODE`, the API credentials and `APCA_API_BASE_URL` all refer to the same environment. Keep `paper` for initial validation; set `live` only when deliberately ready for real-money execution.
 2. Confirm the account identity, buying power and positions in the Alpaca account selected by those credentials.
 3. Avoid manual trades in a symbol while Money Mintter has active exposure in that same symbol; Alpaca aggregates the account's position by symbol, so concurrent manual trades make share ownership ambiguous.
-4. Confirm `ALPACA_REALTIME_FEED=iex` and review whether the account can access the configured historical SIP feed.
+4. Confirm `ALPACA_HISTORICAL_FEED=sip`, `ALPACA_REALTIME_FEED=sip` and `ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK=false`; verify the account has the required real-time SIP entitlement before starting a session.
 5. Confirm the machine has a reliable internet connection and will remain awake for the session.
 6. Run the test suite and review any failures before starting the bot.
 7. Check that no other Money Mintter session is already running.
@@ -372,7 +372,7 @@ Verify that the key and secret belong to the same Alpaca environment selected by
 
 ### Historical data/feed errors
 
-Check the requested feed, account data entitlements, API response and cache provenance. SIP historical suitability and IEX intraday scanning are intentionally separate. Historical fallback is disabled by default; do not enable it just to silence an error without understanding the data-quality consequences.
+Check the requested feed, account data entitlements, API response and cache provenance. All production equity decisions use SIP. IEX is permitted only in isolated diagnostics, never as a production fallback. A missing SIP entitlement or unavailable SIP response must stop new entries; do not weaken this policy to silence an error.
 
 ### No candidates or no orders
 

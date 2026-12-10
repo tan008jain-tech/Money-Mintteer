@@ -20,12 +20,12 @@ def fetch_ict_market_data(
     symbol: str,
     start: datetime,
     end: datetime,
-    feed: str = "iex",
+    feed: str = "sip",
 ) -> ICTAcquisitionResult:
     """
     Retrieve direct 1-minute and 5-minute equity candles using one explicitly
-    selected realtime feed for both streams. Feed provenance is retained.
-    Handles pagination correctly and validates output streams.
+    selected feed for both streams. Production supplies SIP; feed provenance is
+    retained. Handles pagination correctly and validates output streams.
     """
     if start.tzinfo is None or start.utcoffset() is None:
         raise ValueError(f"naive or invalid timezone start datetime encountered: {start}")
