@@ -700,13 +700,37 @@ class MarketScanner:
             f"from pool of {len(pool_input)} symbols."
         )
         for rank, candidate in enumerate(layer4_selected, start=1):
+            # The production selector returns the complete score record. Keep
+            # diagnostics tolerant of narrow injected selector doubles used by
+            # isolated scanner tests and integrations.
+            score = getattr(candidate, "score", None)
+            activity = getattr(candidate, "s_act", None)
+            spy_rs = getattr(candidate, "s_rs_spy", None)
+            sector_rs = getattr(candidate, "s_rs_sector", None)
+            sector_etf = getattr(candidate, "sector_etf", None)
+            has_sector = getattr(candidate, "has_sector_benchmark", False)
+            location = getattr(candidate, "s_location", None)
+            movement = getattr(candidate, "s_move", None)
             self.logger.info(
-                f"[Layer 4 Rank] rank={rank} symbol={candidate.symbol} score={candidate.score:.3f} "
-                f"activity={candidate.s_act if candidate.s_act is not None else 'missing'} "
-                f"spy_rs={candidate.s_rs_spy:.3f} sector_rs={candidate.s_rs_sector:.3f} "
-                f"sector_etf={candidate.sector_etf or 'unmapped'} "
-                f"sector_data={'yes' if candidate.has_sector_benchmark else 'neutral'} "
-                f"location={candidate.s_location:.3f} movement={candidate.s_move:.3f}"
+                f"[Layer 4 Rank] rank={rank} symbol={candidate.symbol} "
+                f"score={score:.3f}" if isinstance(score, (int, float)) else
+                f"[Layer 4 Rank] rank={rank} symbol={candidate.symbol} score=unavailable"
+            )
+            self.logger.info(
+                f"[Layer 4 Factors] symbol={candidate.symbol} "
+                f"activity={activity if activity is not None else 'missing'} "
+                f"spy_rs={spy_rs:.3f}" if isinstance(spy_rs, (int, float)) else
+                f"[Layer 4 Factors] symbol={candidate.symbol} spy_rs=unavailable"
+            )
+            self.logger.info(
+                f"[Layer 4 Factors] sector_rs={sector_rs:.3f} " if isinstance(sector_rs, (int, float)) else
+                "[Layer 4 Factors] sector_rs=unavailable"
+            )
+            self.logger.info(
+                f"[Layer 4 Factors] sector_etf={sector_etf or 'unmapped'} "
+                f"sector_data={'yes' if has_sector else 'neutral'} "
+                f"location={location if location is not None else 'missing'} "
+                f"movement={movement if movement is not None else 'missing'}"
             )
 
         if strategy is not None:

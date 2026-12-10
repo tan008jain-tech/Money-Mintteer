@@ -906,6 +906,13 @@ def test_still_forming_bar_missing_previous_skipped_stale(monkeypatch: pytest.Mo
 
     monkeypatch.setattr(MarketScanner, "is_session_open", lambda sym, now: (True, "Open"))
     scanner = MarketScanner(["AAPL"], FakeStockClient(), logging.getLogger("test"))
+    # This test isolates the downstream 5-minute snapshot freshness guard.
+    # The intentionally gappy 1-minute history is not suitable for the new
+    # 15-minute relative-strength selector, so inject one selected symbol.
+    monkeypatch.setattr(
+        "money_mintter.core.live_bot.select_layer4_candidates",
+        lambda pool, bars, max_candidates=8, **kwargs: [type("Candidate", (), {"symbol": "AAPL"})()],
+    )
     now_utc = datetime(2026, 10, 18, 10, 11, 0, tzinfo=timezone.utc)
 
     with caplog.at_level(logging.WARNING):
@@ -935,10 +942,14 @@ def test_fresh_bar_with_previous_bar_succeeds(monkeypatch: pytest.MonkeyPatch) -
             if now_utc.tzinfo is None:
                 now_utc = now_utc.replace(tzinfo=timezone.utc)
             bar_time = datetime(2026, 10, 18, 10, 10, 0, tzinfo=timezone.utc)
-            end_historical = bar_time - timedelta(minutes=10)
-            bars = [FakeBar((end_historical - timedelta(minutes=i)).replace(tzinfo=timezone.utc), 100, 101, 99, 100, 1000) for i in range(59, -1, -1)]
-            # WITH bar at bar_time - 5 minutes (10:05)
-            bars.append(FakeBar((bar_time - timedelta(minutes=5)).replace(tzinfo=timezone.utc), 100, 101, 99, 100, 1000))
+            # Supply a continuous, aligned one-minute history through the
+            # latest completed bar so the benchmark-relative selector can
+            # calculate its 15-minute comparison window.
+            bars = [
+                FakeBar((bar_time - timedelta(minutes=i)).replace(tzinfo=timezone.utc), 100, 101, 99, 100, 1000)
+                for i in range(60, 0, -1)
+            ]
+            # Includes the previous five-minute boundary at 10:05.
             # Completed bar at bar_time (10:10)
             bars.append(FakeBar(bar_time.replace(tzinfo=timezone.utc), 100, 150, 50, 100, 1000))
             return FakeBarsResponse({req.symbol_or_symbols: bars})
