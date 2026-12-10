@@ -560,7 +560,7 @@ def test_scanner_uses_timeframe_specific_ict_freshness_gates(
     monkeypatch.setattr(
         "money_mintter.core.live_bot.fetch_ict_market_data",
         lambda *args, **kwargs: SimpleNamespace(
-            b1_success=True, b5_success=True, error_message=None
+            b1_success=True, b5_success=True, higher_timeframes_success=True, error_message=None
         ),
     )
 

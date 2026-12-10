@@ -257,8 +257,9 @@ def test_sip_higher_timeframes_are_acquired_and_lookahead_filtered() -> None:
         assert request.timeframe.amount == amount
         assert request.timeframe.unit == unit
         assert request.feed == DataFeed.SIP
-        assert request.start == start
-        assert request.end == end
+        # alpaca-py normalizes Pydantic request datetimes to naive UTC.
+        assert request.start == start.replace(tzinfo=None)
+        assert request.end == end.replace(tzinfo=None)
 
     adapted = adapt_market_data(result, end)
     assert adapted.higher_timeframes_available is True

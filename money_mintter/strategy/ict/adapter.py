@@ -256,7 +256,7 @@ def adapt_market_data(
         and not acquisition_result.higher_timeframes_success
     ):
         raise ValueError(
-            "Dataset completeness rejection: required 1H/4H/Daily hierarchy acquisition failed."
+            "Dataset completeness rejection: higher-timeframe hierarchy acquisition failed (1H/4H/Daily)."
         )
 
     symbol = acquisition_result.symbol

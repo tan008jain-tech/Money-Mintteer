@@ -686,7 +686,7 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
         if sym == "AAPL":
             b1 = [type("C", (), {"timestamp": datetime.now(timezone.utc) - timedelta(minutes=i), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1000, "symbol": "AAPL"})() for i in range(500)]
             b5 = [type("C", (), {"timestamp": datetime.now(timezone.utc) - timedelta(minutes=i*5), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 5000, "symbol": "AAPL"})() for i in range(200)]
-            return type("Acq", (), {"b1_success": True, "b5_success": True, "b1": b1, "b5": b5, "error_message": None})()
+            return type("Acq", (), {"b1_success": True, "b5_success": True, "higher_timeframes_success": True, "b1": b1, "b5": b5, "error_message": None})()
         else:
             raise RuntimeError("MSFT fetch failed")
 

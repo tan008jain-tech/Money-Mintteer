@@ -844,9 +844,12 @@ class MarketScanner:
                         acq_result, now_utc, dedup_tracker=dedup, _allow_historical_evaluation=False, diagnostics=diag
                     )
                     self.logger.info(
-                        f"[ICT HTF Context] symbol={clean_symbol} feed={adapter_res.feed.upper()} "
-                        f"Daily={len(adapter_res.daily)} 4H={len(adapter_res.four_hour)} "
-                        f"1H={len(adapter_res.one_hour)} 15M={len(adapter_res.b15)}"
+                        f"[ICT HTF Context] symbol={clean_symbol} "
+                        f"feed={getattr(adapter_res, 'feed', self.data_feed).upper() if isinstance(getattr(adapter_res, 'feed', self.data_feed), str) else self.data_feed} "
+                        f"Daily={len(getattr(adapter_res, 'daily', ()))} "
+                        f"4H={len(getattr(adapter_res, 'four_hour', ()))} "
+                        f"1H={len(getattr(adapter_res, 'one_hour', ()))} "
+                        f"15M={len(getattr(adapter_res, 'b15', ()))}"
                     )
 
                     if not adapter_res.b1 or not adapter_res.b5:
