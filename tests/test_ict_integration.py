@@ -515,6 +515,10 @@ def test_persistent_deduplication_tracker(monkeypatch: pytest.MonkeyPatch) -> No
         return [mock_raw_signal]
 
     monkeypatch.setattr("money_mintter.strategy.ict.integration.gen_sweep_entries_enriched", mock_gen_sweep_entries)
+    monkeypatch.setattr(
+        "money_mintter.strategy.ict.integration.get_liquidity_levels",
+        lambda *args, **kwargs: [(104.0, "test_opposing_high")],
+    )
 
     tz_utc = timezone.utc
     t_start = datetime(2026, 6, 2, 13, 30, tzinfo=tz_utc)

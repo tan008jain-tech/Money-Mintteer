@@ -1999,6 +1999,8 @@ class LivePortfolioManager:
                             executable_reference_price=curr_price,
                             stop_price=sl_price,
                             target_price=tp_price,
+                            target_source=getattr(inst, "target_source", ""),
+                            reward_risk=getattr(inst, "reward_risk", 0.0),
                             zone_type=inst.zone_type,
                             zone_top=inst.zone_top,
                             zone_bot=inst.zone_bot,
@@ -2054,7 +2056,9 @@ class LivePortfolioManager:
                 self.logger.info(
                     f"ORDER SUBMITTED (class={oc_val if oc is not None else 'unknown'}): "
                     f"{alpaca_side.value} {qty} shares of {sym} @ ~${curr_price:.2f} "
-                    f"(SL: ${sl_price:.2f}, TP: ${tp_price:.2f})"
+                    f"(SL: ${sl_price:.2f}, TP: ${tp_price:.2f}, "
+                    f"Liquidity Target: {getattr(inst, 'target_source', 'unknown')}, "
+                    f"Signal RR: {getattr(inst, 'reward_risk', rr):.2f})"
                 )
 
                 reserve_slot = False
