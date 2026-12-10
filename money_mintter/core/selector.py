@@ -142,7 +142,7 @@ def _relative_strength_score(
     if atr is None or not isfinite(atr) or atr <= 0:
         return None
 
-    volatility_scale = (atr / stock_end) * sqrt(lookback_minutes)
+    volatility_scale = (atr / stock_end) * sqrt(_RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES)
     if not isfinite(volatility_scale) or volatility_scale <= 0:
         return None
 
