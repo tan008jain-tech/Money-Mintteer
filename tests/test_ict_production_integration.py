@@ -1779,3 +1779,28 @@ def test_loss_streak_fails_closed_when_protective_intent_is_unresolved(tmp_path)
     assert sent == 0
     assert quote_client.calls == 0
     assert manager.order_journal_healthy is False
+
+
+def test_unverified_protection_blocks_second_symbol_immediately():
+    client = FakeExecutionTradingClient(entry_status="filled", protection_mode="unverified")
+    manager = LivePortfolioManager(client, logging.getLogger("halt"),
+                                   stock_client=FakeQuoteClient({"AAPL": 100., "MSFT": 100.}))
+    alarms = []
+    manager.on_unprotected = alarms.append
+    manager.submit_ict_instructions([_execution_instruction("AAPL"), _execution_instruction("MSFT")],
+                                    set(), 100000., Settings())
+    assert alarms
+    assert [request.symbol for request in client.requests] == ["AAPL", "AAPL"]
+
+
+@pytest.mark.parametrize("status", [None, "pending_cancel", "filled", "unknown", "suspended"])
+@pytest.mark.parametrize("child", [True, False])
+def test_inactive_protection_rejected(status, child):
+    from money_mintter.core.live_bot import _verify_oco_protection_order
+    common = dict(symbol="AAPL", side="sell", qty=1, time_in_force="day", group_id="oco")
+    stop = dict(**common, id="sl", group_role="stop_loss", type="stop", stop_price=98, status="new")
+    parent = dict(**common, id="tp", group_role="take_profit", order_class="oco",
+                  type="limit", limit_price=105, status="new", legs=[stop])
+    (stop if child else parent)["status"] = status
+    assert not _verify_oco_protection_order(parent, symbol="AAPL", side="sell", quantity=1,
+                                             take_profit_price=105, stop_loss_price=98)[0]

@@ -128,10 +128,10 @@ def _verify_oco_protection_order(
     if _broker_order_text(order, "time_in_force") != "day":
         return False, "OCO take-profit time-in-force is not day"
 
-    terminal_statuses = {"canceled", "expired", "rejected", "replaced", "done_for_day"}
+    active_statuses = {"new", "accepted"}
     parent_status = _broker_order_text(order, "status")
-    if parent_status in terminal_statuses:
-        return False, f"OCO take-profit is already terminal ({parent_status})"
+    if parent_status not in active_statuses:
+        return False, f"OCO take-profit is not confirmed active ({parent_status})"
 
     legs = _broker_order_field(order, "legs")
     if not isinstance(legs, (list, tuple)) or len(legs) != 1:
@@ -162,8 +162,8 @@ def _verify_oco_protection_order(
     if _broker_order_text(stop_leg, "time_in_force") != "day":
         return False, "OCO stop-loss time-in-force is not day"
     child_status = _broker_order_text(stop_leg, "status")
-    if child_status in terminal_statuses:
-        return False, f"OCO stop-loss child is already terminal ({child_status})"
+    if child_status not in active_statuses:
+        return False, f"OCO stop-loss child is not confirmed active ({child_status})"
 
     return True, ""
 
@@ -1217,7 +1217,7 @@ class LivePortfolioManager:
             event_type = event.get("event_type")
             client_id = event.get("client_order_id")
             if event_type in {
-                "entry_submission_rejected", "entry_order_finalized", "entry_order_unfilled"
+                "entry_submission_aborted", "entry_submission_rejected", "entry_order_finalized", "entry_order_unfilled"
             } and client_id:
                 resolved_client_ids.add(str(client_id))
             elif event_type in {"entry_order_submitted", "entry_order_recovered"}:
@@ -1402,22 +1402,23 @@ class LivePortfolioManager:
                             protection_id, GetOrderByIdRequest(nested=True)
                         )
                 protection_legs = _value_for_journal(nested_protection, "legs") or []
-                protection_class = _value_for_journal(nested_protection, "order_class")
-                protection_class_text = str(
-                    getattr(protection_class, "value", protection_class) or ""
-                ).strip().lower()
-                if protection_class_text != "oco" or len(protection_legs) < 2:
-                    self.logger.warning(
-                        f"[Order Journal] OCO remains unverified for "
-                        f"client_order_id={protection_client_id}; new entries remain blocked."
-                    )
-                    continue
                 entry_order_id = str(event.get("entry_order_id") or "")
-                entry_snapshot = (
-                    latest_entry_by_order_id.get(entry_order_id)
-                    or event.get("entry_order")
-                    or {}
+                entry_snapshot = latest_entry_by_order_id.get(entry_order_id) or event.get("entry_order") or {}
+                entry_side = str(entry_snapshot.get("side", "")).lower()
+                close_side = {"buy": "sell", "sell": "buy"}.get(entry_side)
+                verified, reason = _verify_oco_protection_order(
+                    nested_protection, symbol=event.get("symbol"), side=close_side,
+                    quantity=entry_snapshot.get("filled_qty"),
+                    take_profit_price=event.get("take_profit_price"),
+                    stop_loss_price=event.get("stop_loss_price"),
                 )
+                if (not verified or not close_side or not entry_order_id
+                        or entry_snapshot.get("symbol") != event.get("symbol")
+                        or str(_broker_order_field(nested_protection, "id")) != str(protection_id)
+                        or _broker_order_field(nested_protection, "client_order_id") != protection_client_id
+                        or not _broker_order_price_matches(nested_protection, "qty", event.get("requested_qty"))):
+                    self.logger.warning("Unverified recovered OCO %s: %s", protection_client_id, reason)
+                    continue
                 child_snapshots = [
                     snapshot_order(leg, parent_order_id=protection_id)
                     for leg in protection_legs
@@ -1479,7 +1480,8 @@ class LivePortfolioManager:
                 if isinstance(protective_snapshot, dict) and protective_snapshot.get("order_id"):
                     orders[str(protective_snapshot["order_id"])] = {
                         **protective_snapshot,
-                        "order_role": "unknown",
+                        "order_role": ("take_profit" if protective_snapshot.get("group_role") == "take_profit"
+                                       else "unknown"),
                     }
                 for child in event.get("child_orders") or []:
                     if isinstance(child, dict) and child.get("order_id"):
@@ -1641,6 +1643,16 @@ class LivePortfolioManager:
                     "new entries are disabled until journal reconciliation succeeds."
                 )
 
+        # A crash can happen between a fill and the first OCO journal write.
+        # A resolved entry intent alone never proves the remaining shares are safe.
+        try:
+            self._check_open_ioc_protection(journal)
+        except Exception as exc:
+            self.order_journal_healthy = False
+            self.last_order_journal_reconciliation_error = exc
+            self.logger.critical("Cannot establish IOC protection: %s", exc)
+            if self.on_unprotected is not None:
+                self.on_unprotected(str(exc))
         if journal.has_unresolved_entry_intents() or journal.has_unresolved_protection_intents():
             self.order_journal_healthy = False
             self.logger.critical(
@@ -1648,6 +1660,44 @@ class LivePortfolioManager:
                 "new entries stay disabled."
             )
         return self.order_journal_healthy
+
+    def _check_open_ioc_protection(self, journal: OrderLifecycleJournal) -> None:
+        events = journal.read_events()
+        entries = {}
+        intents = {}
+        confirmed = {}
+        for event in events:
+            kind = event.get("event_type")
+            if kind == "entry_order_finalized":
+                entry = event.get("entry_order") or {}
+                if Decimal(str(entry.get("filled_qty") or event.get("filled_qty") or 0)) > 0:
+                    entries[entry["symbol"]] = entry
+            elif kind == "protective_order_intent":
+                intents[event["client_order_id"]] = event
+            elif kind == "protective_order_submitted":
+                confirmed[str(event.get("entry_order_id"))] = event
+        if not entries:
+            return
+        inventory = journal.owned_position_quantities()
+        for symbol, quantity in inventory.items():
+            if symbol not in entries:
+                continue
+            entry = entries[symbol]
+            event = confirmed.get(str(entry["order_id"]), {})
+            parent = event.get("protective_order") or {}
+            intent = intents.get(event.get("client_order_id"), {})
+            if not parent.get("order_id") or not intent:
+                raise ValueError(f"{symbol}: open IOC inventory without confirmed OCO")
+            order = self.trading_client.get_order_by_id(
+                parent["order_id"], filter=GetOrderByIdRequest(nested=True)
+            )
+            ok, reason = _verify_oco_protection_order(
+                order, symbol=symbol, side="sell" if quantity > 0 else "buy",
+                quantity=abs(quantity), take_profit_price=intent.get("take_profit_price"),
+                stop_loss_price=intent.get("stop_loss_price"),
+            )
+            if not ok or str(_broker_order_field(order, "id")) != str(parent["order_id"]):
+                raise ValueError(f"{symbol}: invalid active OCO {reason}")
 
     def reconcile_fee_activities(
         self,
@@ -2035,6 +2085,7 @@ class LivePortfolioManager:
         """
         orders_sent = 0
         self.last_submit_failures = 0
+        batch_start = time.monotonic()
         execution_now = execution_time_utc or datetime.now(timezone.utc)
         if execution_now.tzinfo is None or execution_now.utcoffset() is None:
             self.logger.error(
@@ -2262,7 +2313,17 @@ class LivePortfolioManager:
                 return 0
 
         attempted_symbols: set[str] = set()
+        halt_batch = False
+
+        def entry_allowed(signal_time):
+            now = execution_now + timedelta(seconds=time.monotonic() - batch_start)
+            cutoff = getattr(self, "entry_cutoff", None)
+            return (0 <= (now - signal_time).total_seconds() < MAX_ICT_SIGNAL_AGE_SECONDS
+                    and (cutoff is None or now < cutoff))
+
         for inst in eligible:
+            if halt_batch:
+                break
             if slots_remaining <= 0:
                 break
 
@@ -2348,6 +2409,7 @@ class LivePortfolioManager:
 
             decision_obj = None
             submission_attempted = False
+            acknowledged = False
             client_order_id: str | None = None
             try:
                 if side_val is Side.BUY:
@@ -2425,6 +2487,9 @@ class LivePortfolioManager:
                 )
 
                 alpaca_side = OrderSide.BUY if side_val is Side.BUY else OrderSide.SELL
+                if not entry_allowed(inst.timestamp):
+                    self.logger.info("Skipping %s after quote wait: signal expired or cutoff reached", sym)
+                    continue
                 client_order_id = f"mm-ict-{uuid4().hex}"
                 if self.order_journal is not None:
                     try:
@@ -2492,6 +2557,13 @@ class LivePortfolioManager:
                 if dedup_tracker is not None:
                     dedup_tracker.mark_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
 
+                if not entry_allowed(inst.timestamp):
+                    if dedup_tracker is not None:
+                        dedup_tracker.clear_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
+                    if journal is not None:
+                        journal.append("entry_submission_aborted", client_order_id=client_order_id,
+                                       symbol=sym, reason="expired_or_cutoff")
+                    continue
                 attempted_symbols.add(norm_sym)
                 submission_attempted = True
                 reserve_slot = False
@@ -2500,6 +2572,7 @@ class LivePortfolioManager:
                 reservation_risk = decision_obj.capital_at_risk
 
                 submitted_order = self.trading_client.submit_order(order_req)
+                acknowledged = True
                 entry_order_id = getattr(submitted_order, "id", None)
 
                 terminal_statuses = {"filled", "canceled", "expired", "rejected", "done_for_day"}
@@ -2555,6 +2628,8 @@ class LivePortfolioManager:
                     return current_order, False
 
                 def _append_unprotected(reason: str) -> None:
+                    nonlocal halt_batch
+                    halt_batch = True
                     self.last_submit_failures += 1
                     self.logger.critical(
                         f"[UNPROTECTED POSITION] {sym}: {reason}. "
@@ -3001,7 +3076,7 @@ class LivePortfolioManager:
             except Exception as ord_err:
                 self.last_submit_failures += 1
                 self.logger.error(f"Failed to submit bracket order for {sym}: {ord_err}")
-                if is_broker_rejection(ord_err):
+                if not acknowledged and is_broker_rejection(ord_err):
                     if self.order_journal is not None and client_order_id is not None:
                         try:
                             self.order_journal.append(
@@ -3018,6 +3093,10 @@ class LivePortfolioManager:
                         dedup_tracker.clear_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
                     self.logger.info(f"Broker definitively rejected {sym}; no slot/risk reservation retained.")
                 elif submission_attempted:
+                    halt_batch = True
+                    self.order_journal_healthy = False
+                    if self.on_unprotected is not None:
+                        self.on_unprotected(f"{sym}: entry or protection outcome uncertain: {ord_err}")
                     if self.order_journal is not None and client_order_id is not None:
                         try:
                             self.order_journal.append(
@@ -4000,18 +4079,19 @@ class LiveMarketBot:
             last_known_close = close_time
 
             while True:
-                now = now_fn()
-
                 try:
                     clk = self.trading_client.get_clock()
                     if hasattr(clk, 'next_close') and clk.next_close is not None:
                         nc = clk.next_close
                         if nc.tzinfo is None:
                             nc = nc.replace(tzinfo=timezone.utc)
-                        last_known_close = nc
+                        last_known_close = min(last_known_close, nc)
+                    if not getattr(clk, "is_open", True):
+                        break
                 except Exception as exc:
                     self.logger.warning(f"Failed to re-fetch clock, using last known close {last_known_close}: {exc}")
 
+                now = now_fn()
                 close_time = last_known_close
                 flatten_at = close_time - timedelta(minutes=flatten_mins)
                 cutoff = close_time - timedelta(minutes=no_new_entries_mins)
@@ -4026,6 +4106,7 @@ class LiveMarketBot:
                 if now >= flatten_at:
                     break
 
+                self.portfolio_manager.entry_cutoff = cutoff
                 if now < cutoff:
                     trading_started = True
                     res = self.run_once(now)

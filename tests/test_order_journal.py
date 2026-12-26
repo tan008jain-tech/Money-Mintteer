@@ -1611,25 +1611,7 @@ def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
         entry_order_id="recovered-entry",
         entry_order=entry_order,
         requested_qty=1,
-    )
-    take_profit = SimpleNamespace(
-        id="recovered-tp",
-        client_order_id=None,
-        symbol="AAPL",
-        side="sell",
-        type="limit",
-        order_class="oco",
-        status="new",
-        time_in_force="day",
-        qty="1",
-        filled_qty="0",
-        filled_avg_price=None,
-        submitted_at=None,
-        filled_at=None,
-        group_id="recovered-oco",
-        group_role="take_profit",
-        limit_price="105.00",
-        stop_price=None,
+        take_profit_price=105, stop_loss_price=98,
     )
     stop_loss = SimpleNamespace(
         id="recovered-sl",
@@ -1665,10 +1647,10 @@ def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
         submitted_at=None,
         filled_at=None,
         group_id="recovered-oco",
-        group_role=None,
+        group_role="take_profit",
         limit_price="105.00",
         stop_price=None,
-        legs=[take_profit, stop_loss],
+        legs=[stop_loss],
     )
     flat_oco = SimpleNamespace(
         id="recovered-oco",
@@ -1685,7 +1667,7 @@ def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
         submitted_at=None,
         filled_at=None,
         group_id="recovered-oco",
-        group_role=None,
+        group_role="take_profit",
         limit_price="105.00",
         stop_price=None,
         legs=None,
@@ -1712,8 +1694,6 @@ def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
                         "legs": None,
                     }
                 )
-            if order_id == "recovered-tp":
-                return take_profit
             if order_id == "recovered-sl":
                 return stop_loss
             raise AssertionError(f"Unexpected order lookup: {order_id}")
@@ -1745,7 +1725,6 @@ def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
     assert len(recovered_events) == 1
     assert recovered_events[0]["client_order_id"] == oco_client_id
     assert {child["order_role"] for child in recovered_events[0]["child_orders"]} == {
-        "take_profit",
         "stop_loss",
     }
     assert {
@@ -1753,11 +1732,15 @@ def test_reconciliation_recovers_ambiguous_oco_with_nested_exit_legs(tmp_path):
         for order_id, record in journal.owned_order_records().items()
     } == {
         "recovered-entry": "entry",
-        "recovered-tp": "take_profit",
+        "recovered-oco": "take_profit",
         "recovered-sl": "stop_loss",
     }
     assert journal.owned_position_quantities() == {"AAPL": Decimal("1")}
     assert not journal.has_unresolved_protection_intents()
+    journal.append("fill", **_fill("tp-fill", "recovered-oco", "AAPL", "sell", 1, 105,
+                                   datetime(2026, 12, 1, 14, 5, tzinfo=timezone.utc)))
+    assert journal.owned_position_quantities() == {}
+    assert journal.closed_trade_outcomes(require_reconciled=True)[0]["realized_gross_pnl_usd"] == 5
 
 
 def test_reconciled_closed_trade_outcomes_reject_fill_without_broker_transaction_time(tmp_path):
@@ -1791,3 +1774,21 @@ def test_reconciled_closed_trade_outcomes_reject_fill_without_broker_transaction
 
     with pytest.raises(ValueError, match="lacks broker transaction_time"):
         journal.closed_trade_outcomes(require_reconciled=True)
+
+
+def test_restart_after_ioc_fill_without_oco_trips_safety(tmp_path):
+    import logging
+    from money_mintter.core.live_bot import LivePortfolioManager
+
+    journal = OrderLifecycleJournal(tmp_path / "restart.jsonl")
+    entry = dict(order_id="entry", client_order_id="mm-ict-restart", symbol="AAPL",
+                 side="buy", time_in_force="ioc", status="filled", filled_qty="5")
+    journal.append("entry_order_finalized", client_order_id=entry["client_order_id"],
+                   entry_order=entry, symbol="AAPL", filled_qty=5)
+    journal.append("fill", **_fill("f", "entry", "AAPL", "buy", 5, 100, datetime.now(timezone.utc)))
+    manager = LivePortfolioManager(SimpleNamespace(get_order_by_id=lambda *args: None),
+                                   logging.getLogger("restart"), order_journal=journal)
+    alarms = []
+    manager.on_unprotected = alarms.append
+    assert not manager.reconcile_order_journal()
+    assert alarms and "without confirmed OCO" in alarms[0]

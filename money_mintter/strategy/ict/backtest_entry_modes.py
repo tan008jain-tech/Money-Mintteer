@@ -320,7 +320,7 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                 # Scan 1m AFTER displacement bar closes for the inverting candle
                 # Can't know it's displacement until the 5m bar fully closes.
                 disp_bar_end_ns = b5[disp_idx]["time_ns"] + 5 * NS_MIN
-                ifvg_b1_start = leg_b1_end
+                ifvg_b1_start = len(b1)
                 for _si in range(leg_b1_end, len(b1)):
                     if b1[_si]["time_ns"] >= disp_bar_end_ns:
                         ifvg_b1_start = _si; break
@@ -384,23 +384,23 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                     break
 
         # ── disp_fvg zones (displacement FVG — created BY the displacement move) ──
-        for k in range(sw_bar, min(disp_idx + 2, len(b5))):
-            if k < 1 or k + 1 >= len(b5): continue
-            p, c, n = b5[k-1], b5[k], b5[k+1]
-            if sw_dir == "bull":
-                gap = n["low"] - p["high"]
-                if gap > minimum_disp_fvg_gap:
-                    ft, fb = n["low"], p["high"]
-                    mit = any(b5[j]["close"] < fb for j in range(k+2, len(b5)))
-                    if not mit:
-                        zones.append({"top": ft, "bot": fb, "ce": (ft+fb)/2, "type": "disp_fvg"})
-            else:
-                gap = p["low"] - n["high"]
-                if gap > minimum_disp_fvg_gap:
-                    ft, fb = p["low"], n["high"]
-                    mit = any(b5[j]["close"] > ft for j in range(k+2, len(b5)))
-                    if not mit:
-                        zones.append({"top": ft, "bot": fb, "ce": (ft+fb)/2, "type": "disp_fvg"})
+        disp_end_ns = b5[disp_idx]["time_ns"] + 5 * NS_MIN
+        for k in range(sw_bar, min(disp_idx + 2, len(b5) - 1)):
+            if k < 1:
+                continue
+            p, n = b5[k-1], b5[k+1]
+            ft, fb = ((n["low"], p["high"]) if sw_dir == "bull"
+                      else (p["low"], n["high"]))
+            if ft - fb <= minimum_disp_fvg_gap:
+                continue
+            # Both setup and third gap candle must be closed before a retest.
+            ready = max(disp_end_ns, n["time_ns"] + 5 * NS_MIN)
+            invalidated = next((
+                bar["time_ns"] + 5 * NS_MIN for bar in b5[k+2:]
+                if (bar["close"] < fb if sw_dir == "bull" else bar["close"] > ft)
+            ), None)
+            zones.append({"top": ft, "bot": fb, "ce": (ft+fb)/2,
+                          "type": "disp_fvg", "ready": ready, "invalidated": invalidated})
         if not zones and entries_from_this == 0:
             continue
 
@@ -408,13 +408,15 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
         # Live-accurate: scan 1m bars in real-time order. No 5m close filter.
         # Enter on first 1m bar that touches zone AND closes inside it.
         touched_zones = set()
-        disp_end_ns = b5[disp_idx]["time_ns"] + 5 * NS_MIN
         for zi, z in enumerate(zones[:4]):
             if entries_from_this >= 2: break
             first_touch = None
             for k in range(len(b1)):
                 c1 = b1[k]
-                if c1["time_ns"] < disp_end_ns: continue
+                if c1["time_ns"] < z["ready"]:
+                    continue
+                if z["invalidated"] is not None and c1["time_ns"] + NS_MIN >= z["invalidated"]:
+                    break
                 if not in_kz(c1["hour"], c1["minute"], kz): continue
                 if sw_dir == "bull":
                     if not (c1["low"] <= z["top"] and c1["close"] >= z["bot"]): continue

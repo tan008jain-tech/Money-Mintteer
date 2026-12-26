@@ -320,3 +320,17 @@ def test_fresh_instruction_still_requires_a_fresh_execution_quote() -> None:
 
     assert sent == 0
     assert broker.submissions == 0
+
+
+def test_signal_expires_while_waiting_for_quote(monkeypatch):
+    now = datetime.now(timezone.utc)
+    manager, quotes, broker = _manager()
+    clock = [0.]
+    monkeypatch.setattr("money_mintter.core.live_bot.time.monotonic", lambda: clock[0])
+    def delayed_quote(*args):
+        clock[0] += 2
+        return 100., 99.99, 100.
+    manager._get_execution_quote = delayed_quote
+    manager.submit_ict_instructions([_instruction(now - timedelta(seconds=299))], set(),
+                                    100000., Settings(), execution_time_utc=now)
+    assert not broker.requests

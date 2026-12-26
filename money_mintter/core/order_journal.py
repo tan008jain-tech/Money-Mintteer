@@ -343,8 +343,9 @@ class OrderLifecycleJournal:
                 _store(event.get("entry_order"), "entry")
 
             elif event_type in {"protective_order_submitted", "protective_order_status_uncertain"}:
-                # The OCO parent is a grouping order. Inventory changes belong to
-                # the two protective legs, never to the parent itself.
+                parent = event.get("protective_order") or {}
+                if parent.get("group_role") == "take_profit":
+                    _store(parent, "take_profit")
                 _store(event.get("entry_order"), "entry")
                 for child in event.get("child_orders") or []:
                     _store(child)
@@ -540,6 +541,12 @@ class OrderLifecycleJournal:
                     and protective_parent.get("order_id") is not None
                     else None
                 )
+                # Current OCOs have a tradable TP parent. Legacy grouping
+                # records lack this role and retain their two child orders.
+                linked_oco = protective_parent.get("group_role") == "take_profit"
+                if linked_oco:
+                    _add(protective_parent, role="take_profit",
+                         client_order_id=protective_client_id, default_tif="day")
                 for child in event.get("child_orders") or []:
                     child_role = (
                         str(child.get("order_role") or "unknown").strip().lower()
@@ -554,6 +561,11 @@ class OrderLifecycleJournal:
                             child_role = "stop_loss"
                         elif child_type == "limit":
                             child_role = "take_profit"
+                    # The broker may assign the linked stop its own client ID.
+                    if (linked_oco and child_role == "stop_loss"
+                            and protective_parent.get("group_id")
+                            and child.get("group_id") == protective_parent["group_id"]):
+                        child = {**child, "client_order_id": protective_client_id}
                     _add(
                         child,
                         role=child_role,
@@ -678,6 +690,7 @@ class OrderLifecycleJournal:
             if event_type == "entry_intent":
                 intents.add(client_order_id)
             elif event_type in {
+                "entry_submission_aborted",
                 "entry_submission_rejected",
                 "entry_order_submitted",
                 "entry_order_recovered",

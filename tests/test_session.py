@@ -545,3 +545,24 @@ def test_summary_equity_na_zero_cycles(monkeypatch, caplog):
     with caplog.at_level(logging.INFO):
         bot.run_session(now_fn=lambda: t_open - timedelta(minutes=5), sleep_fn=fake_sleep)
     assert "equity=n/a" in caplog.text
+
+
+def test_clock_rollover_cannot_extend_session():
+    bot = LiveMarketBot()
+    close = datetime(2026, 12, 28, 21, tzinfo=timezone.utc)
+    now = [close - timedelta(minutes=31)]
+    client = FakeTradingClient(FakeClock(True, now[0], close))
+    bot.trading_client = client
+    bot.portfolio_manager = LivePortfolioManager(client, bot.logger)
+    calls = []
+    def delayed_cycle(t):
+        calls.append(t)
+        now[0] = close + timedelta(minutes=1)
+        client.clock = FakeClock(False, close + timedelta(hours=17), close + timedelta(days=1))
+        if len(calls) > 1:
+            bot.kill_switch.trip("unexpected cycle")
+        return {}
+    bot.run_once = delayed_cycle
+    result = bot.run_session(now_fn=lambda: now[0], sleep_fn=lambda _: None)
+    assert len(calls) == 1
+    assert result["status"] == "completed"
