@@ -1053,6 +1053,7 @@ class LivePortfolioManager:
         self.last_flatten_errors = 0
         self._last_equity_date = None
         self.on_unprotected: Any | None = None
+        self.entry_cutoff: datetime | None = None
 
     def _get_execution_quote(
         self,
@@ -1413,6 +1414,7 @@ class LivePortfolioManager:
                     stop_loss_price=event.get("stop_loss_price"),
                 )
                 if (not verified or not close_side or not entry_order_id
+                        or str(entry_snapshot.get("order_id")) != entry_order_id
                         or entry_snapshot.get("symbol") != event.get("symbol")
                         or str(_broker_order_field(nested_protection, "id")) != str(protection_id)
                         or _broker_order_field(nested_protection, "client_order_id") != protection_client_id
@@ -1670,7 +1672,10 @@ class LivePortfolioManager:
             kind = event.get("event_type")
             if kind == "entry_order_finalized":
                 entry = event.get("entry_order") or {}
-                if Decimal(str(entry.get("filled_qty") or event.get("filled_qty") or 0)) > 0:
+                if entry.get("order_class") == "bracket":
+                    continue  # Legacy attached exits are tracked as bracket children.
+                filled = Decimal(str(entry.get("filled_qty") or event.get("filled_qty") or 0))
+                if filled > 0:
                     entries[entry["symbol"]] = entry
             elif kind == "protective_order_intent":
                 intents[event["client_order_id"]] = event
@@ -1696,7 +1701,9 @@ class LivePortfolioManager:
                 quantity=abs(quantity), take_profit_price=intent.get("take_profit_price"),
                 stop_loss_price=intent.get("stop_loss_price"),
             )
-            if not ok or str(_broker_order_field(order, "id")) != str(parent["order_id"]):
+            if (not ok or str(_broker_order_field(order, "id")) != str(parent["order_id"])
+                    or str(_broker_order_field(order, "group_id")) != str(parent.get("group_id"))
+                    or str(intent.get("entry_order_id")) != str(entry["order_id"])):
                 raise ValueError(f"{symbol}: invalid active OCO {reason}")
 
     def reconcile_fee_activities(
@@ -2317,7 +2324,7 @@ class LivePortfolioManager:
 
         def entry_allowed(signal_time):
             now = execution_now + timedelta(seconds=time.monotonic() - batch_start)
-            cutoff = getattr(self, "entry_cutoff", None)
+            cutoff = self.entry_cutoff
             return (0 <= (now - signal_time).total_seconds() < MAX_ICT_SIGNAL_AGE_SECONDS
                     and (cutoff is None or now < cutoff))
 
@@ -3744,6 +3751,8 @@ class LiveMarketBot:
         locked_normalized = {normalize_symbol(s) for s in locked_symbols_raw} | open_order_symbols
 
         self.portfolio_manager.reconcile_order_journal()
+        if self.kill_switch.tripped:
+            return {"evaluated": 0, "signals": 0, "orders_sent": 0, "halted": True}
         journal = getattr(self.portfolio_manager, "order_journal", None)
         if journal is not None:
             for closed_symbol in closed_externally:

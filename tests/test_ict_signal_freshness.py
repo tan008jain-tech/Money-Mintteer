@@ -334,3 +334,29 @@ def test_signal_expires_while_waiting_for_quote(monkeypatch):
     manager.submit_ict_instructions([_instruction(now - timedelta(seconds=299))], set(),
                                     100000., Settings(), execution_time_utc=now)
     assert not broker.requests
+
+
+def test_expired_after_intent_write_does_not_leave_pending_order(monkeypatch, tmp_path):
+    from money_mintter.core.order_journal import OrderLifecycleJournal
+
+    manager, _, broker = _manager()
+    manager.order_journal = journal = OrderLifecycleJournal(tmp_path / "expiry.jsonl")
+    clock = [0.]
+    monkeypatch.setattr("money_mintter.core.live_bot.time.monotonic", lambda: clock[0])
+    append = journal.append
+
+    def slow_write(kind, **payload):
+        result = append(kind, **payload)
+        if kind == "entry_intent":
+            clock[0] += 2
+        return result
+
+    monkeypatch.setattr(journal, "append", slow_write)
+    tracker = ICTDeduplicationTracker()
+    now = datetime.now(timezone.utc)
+    manager.submit_ict_instructions([_instruction(now - timedelta(seconds=299))], set(),
+                                    100000., Settings(), execution_time_utc=now, dedup_tracker=tracker)
+    assert not broker.requests
+    assert not tracker.pending_symbols
+    assert not journal.has_unresolved_entry_intents()
+    assert [e["event_type"] for e in journal.read_events()] == ["entry_intent", "entry_submission_aborted"]
