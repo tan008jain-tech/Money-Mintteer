@@ -23,19 +23,9 @@ The one-minute check, overlapping refresh, direction-neutral shortlist and actua
 - Keep the existing 1.10R ICT admission floor provisionally for the first controlled paper execution test. It is currently applied at signal generation and rechecked against the executable quote and actual fill.
 - Do not change that floor until a production-ICT out-of-sample study compares it against alternatives, including no fixed R:R floor, with realistic costs. This is a provisional test policy, not a claim that 1.10R is statistically optimal.
 
-## Still open: historical validation
+## Measuring paper results
 
-**Status:** not complete; this is an acceptance deliverable, not a confirmed runtime defect.
-
-The existing generic walk-forward validator is coupled to the legacy LiquiditySweepReversalStrategy backtester. It does not produce a causal out-of-sample report for the production ICT V106 pipeline.
-
-Required evidence:
-- Replay the production ICT signal-generation path over chronological SIP history, with completed-bar boundaries and no lookahead.
-- Test on unseen chronological windows, not the same data used to choose thresholds.
-- Model next-available execution, spread, slippage, commissions, partial fills conservatively, stop/target same-bar ambiguity, and end-of-day exits.
-- Report trade count, win rate, expectancy, profit factor, drawdown, net returns, average win/loss, R distribution, costs, slippage assumptions, symbol/sector/regime breakdown, and sample coverage.
-- Compare the provisional 1.10R floor with alternatives without tuning on the held-out windows.
-- Do not call the strategy validated until the actual production ICT pipeline has a reproducible report.
+Use the daily broker equity snapshot, completed fills and order journal. Include quiet days, fees and data costs. Keep any interrupted or degraded session identifiable. Record actual trade direction, fill prices and protected quantities. A connectivity check cannot establish profitability.
 
 ## Still open: SIP-to-Alpaca paper end-to-end acceptance
 

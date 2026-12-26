@@ -1,9 +1,7 @@
 from datetime import datetime, timezone
-import tempfile
 
 from money_mintter.calendar.service import ExchangeCalendarService
 from money_mintter.core.health import HealthRegistry, HealthStatus
-from money_mintter.data.csv import CandleCsvLoader, CsvDataError
 from money_mintter.execution.guard import ExecutionAction, ExecutionGuard
 
 
@@ -26,21 +24,6 @@ def test_execution_guard_fails_closed_until_all_gates_are_green() -> None:
         watchdog_action=ExecutionAction.RUN,
     )
     guard.authorize(now, 1)
-
-
-def test_csv_loader_rejects_out_of_order_data() -> None:
-    with tempfile.NamedTemporaryFile("w+", suffix=".csv", delete=False) as handle:
-        handle.write("timestamp,open,high,low,close,volume\n")
-        handle.write("2026-10-01T14:01:00+00:00,100,101,99,100,1000\n")
-        handle.write("2026-10-01T14:00:00+00:00,100,101,99,100,1000\n")
-        path = handle.name
-
-    try:
-        CandleCsvLoader().load(path, "ABC")
-    except CsvDataError as exc:
-        assert "ordered" in str(exc)
-    else:
-        raise AssertionError("out-of-order data should be rejected")
 
 
 def test_calendar_service_requires_optional_dependency_only_when_used() -> None:

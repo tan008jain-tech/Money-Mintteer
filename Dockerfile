@@ -7,6 +7,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 COPY pyproject.toml ./
 COPY money_mintter ./money_mintter
 
-RUN pip install --no-cache-dir .
+RUN pip install --no-cache-dir --no-compile . && python -m money_mintter.main --help
+VOLUME ["/app/logs", "/app/data/cache"]
 
-CMD ["python", "-m", "money_mintter.main"]
+ENTRYPOINT ["python", "-m", "money_mintter.main"]
+CMD ["--check"]

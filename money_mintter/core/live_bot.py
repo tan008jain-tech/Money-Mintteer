@@ -3902,6 +3902,8 @@ class LiveMarketBot:
         fh_daily, fh_master = create_logging_file_handlers(log_dir)
         fh_daily.setFormatter(formatter)
         fh_master.setFormatter(formatter)
+        # Keep the full daily record without duplicating every scan in the master log.
+        fh_master.setLevel(logging.WARNING)
         sh = logging.StreamHandler(sys.stdout)
         sh.setFormatter(formatter)
 

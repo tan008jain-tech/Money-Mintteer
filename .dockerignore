@@ -1,0 +1,17 @@
+# Allow only the Python sources required by the Alpaca session.
+**
+!pyproject.toml
+!money_mintter/*.py
+!money_mintter/calendar/*.py
+!money_mintter/strategy/*.py
+!money_mintter/strategy/ict/*.py
+!money_mintter/core/*.py
+money_mintter/core/analyzer.py
+money_mintter/core/candidates.py
+money_mintter/core/engine.py
+money_mintter/core/health.py
+money_mintter/core/pipeline.py
+money_mintter/core/recovery.py
+money_mintter/core/runtime.py
+money_mintter/core/sessions.py
+money_mintter/core/trade_manager.py

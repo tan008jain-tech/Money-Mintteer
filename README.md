@@ -71,7 +71,7 @@ The production scanner acquires SIP 1-minute, 5-minute, 1-hour, 4-hour and Daily
 
 On cold start and hourly refresh, the production scanner requests approximately 30 calendar days of 1-minute, 5-minute, 1-hour, 4-hour and Daily data for ICT evaluation. Between refreshes, the scanner replaces an overlapping 15-minute window of 1m and 5m history. A failed incremental request blocks that symbol. The required 1H/4H/Daily hierarchy must be complete; a failed or empty required stream rejects that symbol's ICT analysis. Data availability and history limits depend on the Alpaca account and selected feed.
 
-The ICT strategy is the signal-generation component. The surrounding Money Mintter code handles data acquisition, adaptation, signal lifecycle/deduplication, portfolio constraints, broker interaction and operational safety. Production ICT targets now use the nearest opposing liquidity level from the validated same-session/prior-session map; a setup is rejected when that first opposing level cannot deliver at least 1.10R. Production does not jump over a nearer liquidity level or substitute a synthetic fixed-R target. The selected source label and realised structural reward/risk are carried with the execution instruction. Production ICT price distances are derived from each symbol's completed 1-minute and 5-minute ATRs, including FVG gap/width/proximity, inversion clearance, structural stop padding, minimum risk distance and liquidity-level deduplication. Production also bypasses the legacy futures point-value/contract-count risk cap because share-based account risk is enforced by Money Mintter's equity risk engine. The ratios are provisional research starting points; they must be evaluated with out-of-sample historical data and are not claimed to be optimal. Omitting the profile retains the existing research defaults for controlled baseline comparisons. Do not treat the older `run_paper_demo.py` or legacy research strategy files as the production ICT session.
+The ICT strategy is the signal-generation component. The surrounding Money Mintter code handles data acquisition, adaptation, signal lifecycle/deduplication, portfolio constraints, broker interaction and operational safety. Production ICT targets now use the nearest opposing liquidity level from the validated same-session/prior-session map; a setup is rejected when that first opposing level cannot deliver at least 1.10R. Production does not jump over a nearer liquidity level or substitute a synthetic fixed-R target. The selected source label and realised structural reward/risk are carried with the execution instruction. Production ICT price distances are derived from each symbol's completed 1-minute and 5-minute ATRs, including FVG gap/width/proximity, inversion clearance, structural stop padding, minimum risk distance and liquidity-level deduplication. Production also bypasses the legacy futures point-value/contract-count risk cap because share-based account risk is enforced by Money Mintter's equity risk engine. The ratios are provisional research starting points; they must be evaluated with out-of-sample historical data and are not claimed to be optimal. Omitting the profile retains the existing research defaults for controlled baseline comparisons.
 
 ### Market-data policy
 
@@ -245,16 +245,25 @@ Before launching:
 3. Keep this account dedicated to one bot instance. A lock in the local log directory cannot coordinate two laptops or two separate log directories.
 4. Confirm `ALPACA_HISTORICAL_FEED=sip`, `ALPACA_REALTIME_FEED=sip` and `ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK=false`; verify the account has the required real-time SIP entitlement before starting a session.
 5. Confirm the machine has a reliable internet connection and will remain awake for the session.
-6. Run the test suite and review any failures before starting the bot.
-7. Check that no other Money Mintter session is already running.
+6. Check that no other session is running. Use a dedicated, empty Alpaca paper account. Session cleanup can cancel all orders and close all positions on the selected account.
 
-### 5.2 Start the production session
+### 5.2 Direct Alpaca paper checks
 
-From the repository root, with the virtual environment active:
+From the repository root, with the virtual environment active, run this during regular US trading hours after the first complete five-minute bar.
 
 ~~~powershell
-python run_live_market.py
+python -m money_mintter.main --scan
 ~~~
+
+The paper-only launcher checks the account, inventory, clock, SPY history and a fresh streaming SIP quote. It then performs one production discovery and scanner pass. It can refresh local caches. It cannot submit or cancel orders in this mode. Use `--check` for just the connection checks. Exit code 3 means the check was incomplete, for example because markets were closed. A successful scan can return zero signals. It does not confirm fills or order protection.
+
+To start one actual trading session on the dedicated paper account, run this separately.
+
+~~~powershell
+python -m money_mintter.main --session
+~~~
+
+The existing `python run_live_market.py` entry point supports both live and paper accounts. The paper-only launcher rejects live mode.
 
 The session checks broker exposure before discovery. A qualifying order uses a marketable limit with immediate-or-cancel (IOC) duration. After an entry fills, the bot separately requests a linked take-profit and stop-loss pair (OCO) for the filled shares. This creates a brief exposure window. Verify support for both order types on the selected paper account.
 
@@ -284,13 +293,17 @@ The current runner uses these exit codes:
 
 A skipped session is not a completed trading session. A halted, interrupted or error result requires log review. If the terminal reports remaining positions, `UNKNOWN`, or an incomplete flatten, open the selected Alpaca account dashboard immediately, reconcile open orders and positions, and close anything that remains before restarting Money Mintter.
 
-### 5.5 Do not confuse the demo with the production session
+### 5.5 Container deployment
 
-`run_paper_demo.py` is a self-contained simulated demo. It creates a local `PaperBroker`, injects a synthetic AAPL trade and serves a demo dashboard on `http://127.0.0.1:8765`. It does not run the Alpaca live-market scanner or the production ICT V106 session.
+Build from the repository root. Docker defaults to a paper connection check. Use a separate command to run a session. Mount the same logs volume for each run so the lock and order journal survive restarts. Only one instance may use the account.
 
-Use `python run_live_market.py` for the actual Alpaca-backed session. Paper or live execution is selected by `MM_TRADING_MODE`.
+~~~powershell
+docker build -t money-mintter .
+docker run --rm --env-file .env -v mm-logs:/app/logs -v mm-cache:/app/data/cache money-mintter --scan
+docker run --rm --env-file .env -v mm-logs:/app/logs -v mm-cache:/app/data/cache money-mintter --session
+~~~
 
----
+The runtime image excludes development tools and tests. Keep credentials outside the image. The container runs once per invocation. No recurring job is installed.
 
 ## 6. Configuration reference
 
@@ -342,7 +355,7 @@ By default, runtime records are written under `logs/`. Override the directory wi
 | File | Contents |
 |---|---|
 | `live_market_YYYYMMDD.log` | Date-specific operational log (UTC date) |
-| `live_market.log` | Rolling master operational log |
+| `live_market.log` | Rolling warnings and errors |
 | `order_lifecycle.jsonl` | Order submissions, broker order/fill observations, reconciliation and fee-activity events |
 | `mm_session.lock` | Single-session lock |
 
@@ -409,15 +422,15 @@ Check the Alpaca paper account directly. Reconcile and close remaining positions
 │   ├── core/                 # Universe, scanning, risk, execution and session orchestration
 │   ├── data/                 # Data helpers and historical-data utilities
 │   ├── domain/               # Shared domain models
-│   ├── research/             # Research, diagnostics and backtesting utilities
+│   ├── research/             # Post-session workflow analysis
 │   └── strategy/
 │       └── ict/              # ICT V106 strategy, acquisition, adapter and integration
 ├── docs/                     # Architecture, strategy and research notes
 ├── tests/                    # Unit and integration tests
 ├── data/cache/               # Persisted universe/suitability caches
 ├── logs/                     # Local runtime logs and order journal
-├── run_live_market.py        # Production Alpaca paper-session entry point
-├── run_paper_demo.py         # Synthetic local demo (not production market scanning)
+├── run_live_market.py        # Mode-selectable Alpaca session entry point
+├── money_mintter/main.py     # Paper-only checks and session launcher
 ├── pyproject.toml            # Python package and dependency configuration
 └── .env.example              # Local configuration template
 ~~~

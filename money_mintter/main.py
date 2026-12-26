@@ -1,63 +1,145 @@
+"""Paper-only launcher. With no arguments, use read-only Alpaca operations."""
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import argparse
+from datetime import datetime, timedelta, timezone
+import logging
+from math import isfinite
+import os
 
-from money_mintter.brokers.paper import PaperBroker
+from alpaca.data.historical import StockHistoricalDataClient
+from alpaca.trading.enums import AccountStatus, QueryOrderStatus
+from alpaca.trading.requests import GetOrdersRequest
+from dotenv import load_dotenv
+
 from money_mintter.config import Settings
-from money_mintter.core.candidates import CandidateRanker
-from money_mintter.core.engine import MoneyMintterEngine
-from money_mintter.core.risk import RiskEngine
-from money_mintter.core.sessions import SessionEngine
-from money_mintter.core.trade_manager import TradeManager
-from money_mintter.domain import Candidate, Quote, Side, TradeSignal, WalletLedger
+from money_mintter.core import live_bot
+from money_mintter.core.http_timeout import apply_default_timeout
+from money_mintter.core.session_lock import SessionLock
+from money_mintter.core.sip_quote_stream import SIPQuoteStream
+from money_mintter.strategy.ict.acquisition import fetch_ict_market_data
 
 
-def run_demo() -> None:
-    settings = Settings()
-    now = datetime(2026, 10, 1, 14, 0, tzinfo=timezone.utc)
+def validate_paper(s: Settings) -> None:
+    if s.trading_mode != "paper" or s.alpaca_base_url.rstrip("/") != "https://paper-api.alpaca.markets":
+        raise ValueError("This launcher accepts only the Alpaca paper endpoint and MM_TRADING_MODE=paper.")
+    if not s.alpaca_api_key.strip() or not s.alpaca_secret_key.strip():
+        raise ValueError("Set APCA_API_KEY_ID and APCA_API_SECRET_KEY locally for the paper account.")
+    if (s.alpaca_historical_feed != "sip" or s.alpaca_realtime_feed != "sip"
+            or s.alpaca_allow_historical_feed_fallback):
+        raise ValueError("Both feeds must be SIP with cross-feed fallback disabled.")
 
-    broker = PaperBroker(
-        settings.initial_capital,
-        settings.paper_slippage_bps,
-        settings.paper_commission_bps,
-    )
-    wallet = WalletLedger(settings.initial_capital)
-    risk = RiskEngine(
-        settings.risk_per_trade_pct,
-        settings.max_position_pct,
-        settings.max_portfolio_risk_pct,
-    )
-    manager = TradeManager(broker, risk, wallet)
-    engine = MoneyMintterEngine(
-        broker,
-        manager,
-        SessionEngine.default(),
-        CandidateRanker(settings.min_candidate_score, settings.max_deep_candidates),
-    )
 
-    candidates = [
-        Candidate("DEMO", "NYSE", 0.95, 0.88, 0.92, 0.91, now),
-        Candidate("NOISE", "NYSE", 0.72, 0.60, 0.58, 0.50, now),
-    ]
-    quotes = {
-        "DEMO": Quote("DEMO", 99.95, 100.05, 100.00, now),
-    }
-    signal = TradeSignal(
-        "DEMO", Side.BUY, 100.05, 98.05, 108.05, 0.91, now, "demo validated setup"
-    )
+def check_connection(s: Settings, *, scan: bool = False) -> int:
+    """No order submission, cancellation, position closure or journal changes."""
+    key, secret = s.alpaca_api_key, s.alpaca_secret_key
+    broker = live_bot._create_trading_client(s, key, secret)
+    data = StockHistoricalDataClient(key, secret)
+    for client in (broker, data):
+        apply_default_timeout(client, s.http_connect_timeout_seconds, s.http_read_timeout_seconds)
 
-    opened = engine.cycle(now, candidates, quotes, [signal])
-    print("Open markets:", opened.open_markets)
-    print("Deep candidates:", [(x.candidate.symbol, round(x.score, 3)) for x in opened.deep_candidates])
-    print("Events:", [(x.kind, x.symbol, x.message) for x in opened.trade_events])
+    print("Checking paper account, inventory and broker clock...")
+    account = broker.get_account()
+    if account.status != AccountStatus.ACTIVE or any((
+        account.account_blocked, account.trading_blocked, account.trade_suspended_by_user
+    )):
+        raise ValueError("Paper account inactive, blocked or suspended.")
+    equity, buying_power = float(account.equity), float(account.buying_power)
+    if not all(isfinite(v) and v > 0 for v in (equity, buying_power)):
+        raise ValueError("Check paper account equity and buying power.")
+    print(f"Paper equity USD {equity:.2f}, buying power USD {buying_power:.2f}")
+    positions = broker.get_all_positions()
+    orders = broker.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
+    if positions != [] or orders != []:
+        raise ValueError("Account not confirmed flat. Review positions and open orders in Alpaca.")
+    clock = broker.get_clock()
+    if not clock.is_open:
+        print(f"Market closed. Next open {clock.next_open}. Repeat during market hours for SIP checks.")
+        return 3
 
-    exit_time = now.replace(second=30)
-    exit_quote = Quote("DEMO", 108.10, 108.20, 108.15, exit_time)
-    closed = engine.cycle(exit_time, candidates, {"DEMO": exit_quote}, [])
-    print("Close events:", [(x.kind, x.symbol, x.message, round(x.fill.realized_pnl or 0, 2)) for x in closed.trade_events])
-    print("Wallet Balance:", round(wallet.wallet, 2))
-    print("Broker cash:", round(broker.available_cash, 2))
+    print("Checking SIP bars for SPY on all five native timeframes...")
+    now = clock.timestamp.astimezone(timezone.utc)
+    if abs((datetime.now(timezone.utc) - now).total_seconds()) > 10:
+        raise ValueError("Local and broker clocks differ by over ten seconds. Check time synchronization.")
+    bars = fetch_ict_market_data(data, "SPY", now - timedelta(days=live_bot.HISTORY_DAYS), now,
+                                 feed="sip", include_higher_timeframes=True)
+    if not (bars.b1_success and bars.b5_success and bars.higher_timeframes_success
+            and bars.daily_candles and bars.one_hour_candles and bars.four_hour_candles):
+        raise ValueError("Incomplete SIP history. Check data permissions and connectivity.")
+    for minutes, series in ((1, bars.b1_candles), (5, bars.b5_candles)):
+        boundary = now.replace(minute=now.minute // minutes * minutes, second=0, microsecond=0)
+        completed = [b for b in series if b.timestamp < boundary]
+        if len(completed) < 15 or completed[-1].timestamp != boundary - timedelta(minutes=minutes):
+            raise ValueError(f"Missing recent closed {minutes}m SPY bars. Retry after a full bar closes.")
+
+    print("Checking the production SIP quote stream...")
+    stream = SIPQuoteStream(key, secret, logging.getLogger(__name__),
+                            max_future_skew_seconds=s.quote_max_future_skew_seconds)
+    try:
+        quote = stream.get_latest_quote("SPY", max_age_seconds=s.quote_max_age_seconds,
+                                        max_future_skew_seconds=s.quote_max_future_skew_seconds,
+                                        wait_seconds=s.quote_stream_wait_seconds)
+        if quote is None:
+            raise ValueError("No fresh SPY quote. Check SIP access and other active streams.")
+    finally:
+        stream.stop()
+    print("Paper account and SIP checks passed. No orders sent. Order handling is still unverified.")
+    if scan:
+        print("Running one read-only production scan. First discovery can take several minutes.")
+        logger = logging.getLogger("paper.scan")
+        pool = live_bot.discover_universe(broker, logger, key)
+        if not pool:
+            raise ValueError("No validated daily pool. Check discovery, SIP permissions and data quality.")
+        scanner = live_bot.MarketScanner(pool, data, logger)
+        scanner.candidate_limit = min(8, s.max_deep_candidates)
+        scanner.affordable_price = min(buying_power, equity * min(s.max_position_pct, s.max_single_position_pct))
+        clock = broker.get_clock()
+        if not clock.is_open:
+            raise ValueError("Market closed during discovery. Repeat during regular hours.")
+        now = clock.timestamp.astimezone(timezone.utc)
+        instructions, _ = scanner.scan_universe(now, set())
+        print(f"Daily pool {len(pool)}, shortlisted {scanner.last_l4_selected}, "
+              f"ICT evaluations {scanner.ict_evaluation_successes}, signals {len(instructions)}.")
+        if scanner.benchmark_unavailable or scanner.last_scan_errors or scanner.ict_errors:
+            raise ValueError("Scan incomplete. Check SPY and symbol acquisition errors.")
+        if not scanner.ict_evaluation_successes:
+            print("No completed ICT evaluations. Retry after warm-up or when candidates qualify.")
+            return 3
+        print("Read-only scan complete. No signal is required. No orders were sent.")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--check", action="store_true", help="Check paper connectivity without trading (default)")
+    mode.add_argument("--scan", action="store_true", help="Also run one real scan without sending orders")
+    mode.add_argument("--session", action="store_true", help="Run one Alpaca paper session with order execution")
+    args = parser.parse_args()
+    load_dotenv()
+    try:
+        settings = Settings()
+        validate_paper(settings)
+    except ValueError as exc:
+        print(f"Configuration error: {exc}")
+        return 2
+    if args.session:
+        return live_bot.main()
+    lock = SessionLock(os.path.join(os.getenv("MM_LOG_DIR", "logs"), "mm_session.lock"))
+    if not lock.acquire():
+        print("Cannot lock the log directory. Check permissions and existing sessions.")
+        return 4
+    try:
+        return check_connection(settings, scan=args.scan)
+    except ValueError as exc:
+        print(f"Check incomplete: {exc}")
+        return 1
+    except Exception as exc:
+        print(f"Alpaca check failed ({type(exc).__name__}). Check network, paper keys and SIP access.")
+        return 1
+    finally:
+        lock.release()
 
 
 if __name__ == "__main__":
-    run_demo()
+    raise SystemExit(main())
