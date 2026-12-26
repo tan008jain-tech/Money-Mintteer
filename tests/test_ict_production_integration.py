@@ -58,6 +58,12 @@ class FakeExecutionTradingClient:
         self.oco_count = 0
         self.emergency_count = 0
 
+    def get_asset(self, symbol):
+        return SimpleNamespace(tradable=True, shortable=True, easy_to_borrow=True)
+
+    def get_account(self):
+        return SimpleNamespace(shorting_enabled=True)
+
     def submit_order(self, request):
         self.requests.append(request)
         order_class = getattr(request, "order_class", None)
@@ -1793,7 +1799,7 @@ def test_unverified_protection_blocks_second_symbol_immediately():
     assert [request.symbol for request in client.requests] == ["AAPL", "AAPL"]
 
 
-@pytest.mark.parametrize("status", [None, "pending_cancel", "filled", "unknown", "suspended"])
+@pytest.mark.parametrize("status", [None, "accepted", "pending_new", "pending_cancel", "filled", "unknown", "suspended"])
 @pytest.mark.parametrize("child", [True, False])
 def test_inactive_protection_rejected(status, child):
     from money_mintter.core.live_bot import _verify_oco_protection_order
@@ -1804,3 +1810,73 @@ def test_inactive_protection_rejected(status, child):
     (stop if child else parent)["status"] = status
     assert not _verify_oco_protection_order(parent, symbol="AAPL", side="sell", quantity=1,
                                              take_profit_price=105, stop_loss_price=98)[0]
+
+
+def test_price_rejected_front_loses_priority():
+    broker = FakeExecutionTradingClient()
+    pm = LivePortfolioManager(broker, logging.getLogger(), FakeQuoteClient(quote_overrides={
+        "AAA": (99.98, 100), "BBB": (99.98, 100)
+    }))
+    fallback = _execution_instruction("AAA", score=4)
+    valid = _execution_instruction("BBB", score=7)
+    rejected = _execution_instruction("AAA", entry=99.60, stop=99, target=100.30, score=8)
+    count = pm.submit_ict_instructions([rejected, fallback, valid], set(), 2600, Settings(max_open_positions=1))
+    assert count == 1 and broker.requests[0].symbol == "BBB"
+
+
+@pytest.mark.parametrize("confirmed", [False, True])
+def test_small_fill_requires_proven_symbol_cleanup(confirmed):
+    class Broker(FakeExecutionTradingClient):
+        def submit_order(self, req):
+            order = super().submit_order(req)
+            if self.emergency_count and confirmed:
+                order.symbol, order.status, order.filled_qty, order.side = req.symbol, "filled", req.qty, req.side
+            return order
+
+        def get_all_positions(self):
+            return [SimpleNamespace(symbol="OTHER", qty=2)]
+
+        def get_orders(self, request):
+            return []
+
+    broker = Broker(entry_status="canceled", filled_qty="1", filled_avg_price="100")
+    pm = LivePortfolioManager(broker, logging.getLogger(), FakeQuoteClient(quote_overrides={"AAA": (99.98, 100)}))
+    alarms = []
+    pm.on_unprotected = alarms.append
+    pm.submit_ict_instructions([_execution_instruction("AAA", stop=99.5, target=101)], {"OTHER"}, 2600, Settings())
+    assert broker.emergency_count == 1
+    assert bool(alarms) == (not confirmed)
+
+
+def test_bid_side_long_stop_and_unborrowable_short():
+    broker = FakeExecutionTradingClient()
+    broker.get_asset = lambda sym: SimpleNamespace(tradable=True, shortable=True, easy_to_borrow=False)
+    broker.get_account = lambda: SimpleNamespace(shorting_enabled=True)
+    pm = LivePortfolioManager(broker, logging.getLogger(), FakeQuoteClient(quote_overrides={"AAA": (99.98, 100)}))
+    pm.submit_ict_instructions([_execution_instruction("AAA", stop=99.99),
+                                _execution_instruction("BBB", side=Side.SELL, stop=102, target=95)],
+                               set(), 2600, Settings())
+    assert not broker.requests
+
+
+def test_fresh_sweep_after_restart_and_slow_scan_revalidation():
+    from dataclasses import replace
+    broker = FakeExecutionTradingClient()
+    pm = LivePortfolioManager(broker, logging.getLogger(), FakeQuoteClient(quote_overrides={"AAA": (99.98, 100)}))
+    pm.filled_sweeps.add(("AAA", 10))
+    inst = replace(_execution_instruction("AAA"), sweep_ns=10)
+    assert pm.submit_ict_instructions([inst], set(), 2600, Settings()) == 0
+    fresh = replace(inst, sweep_ns=20, checked_through=inst.timestamp-timedelta(seconds=60))
+    assert pm.submit_ict_instructions([fresh], set(), 2600, Settings()) == 0
+    assert not broker.requests
+    fresh = replace(fresh, checked_through=inst.timestamp)
+    assert pm.submit_ict_instructions([fresh], set(), 2600, Settings()) == 1
+    assert ("AAA", 20) in pm.filled_sweeps
+
+
+@pytest.mark.parametrize("limits", [{"min_reward_risk": 3}, {"min_target_pct": 6}])
+def test_stricter_configured_economics_block_entry(limits):
+    broker = FakeExecutionTradingClient()
+    pm = LivePortfolioManager(broker, logging.getLogger(), FakeQuoteClient(quote_overrides={"AAA": (99.98, 100)}))
+    assert pm.submit_ict_instructions([_execution_instruction("AAA")], set(), 2600, Settings(**limits)) == 0
+    assert not broker.requests

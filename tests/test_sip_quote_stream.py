@@ -227,3 +227,44 @@ def test_portfolio_execution_quote_uses_stream_cache_instead_of_rest():
     )
     assert result == (100.02, 100.00, 100.02)
     assert calls["args"] == ("AAPL", 10.0, 2.0, 5.0)
+
+
+def test_dynamic_subscription_can_receive_concurrent_quote():
+    class ConcurrentStream(FakeStream):
+        def subscribe_quotes(self, handler, *symbols):
+            if self.started.is_set():
+                callback = threading.Thread(target=asyncio.run, args=(self._emit(["AAA"]),))
+                callback.start()
+                callback.join(1)
+                assert not callback.is_alive(), "SDK loop blocked on the cache lock"
+            super().subscribe_quotes(handler, *symbols)
+
+    client = SIPQuoteStream("x", "y", logging.getLogger(), stream_factory=ConcurrentStream)
+    try:
+        client.subscribe(["AAA"])
+        assert client._stream.started.wait(1)
+        client.subscribe(["BBB"])
+        assert client.subscribed_symbols == ("AAA", "BBB")
+    finally:
+        client.stop()
+
+
+def test_unresponsive_subscription_fails_closed():
+    import pytest
+    gate = threading.Event()
+
+    class BlockedStream(FakeStream):
+        def subscribe_quotes(self, handler, *symbols):
+            gate.wait(2)
+
+    client = SIPQuoteStream("x", "y", logging.getLogger(),
+                            data_timeout_seconds=.05, stream_factory=BlockedStream)
+    try:
+        with pytest.raises(RuntimeError):
+            client.subscribe(["ABC"])
+        assert isinstance(client.last_error, TimeoutError)
+        with pytest.raises(RuntimeError):
+            client.subscribe(["XYZ"])
+    finally:
+        gate.set()
+        client.stop()

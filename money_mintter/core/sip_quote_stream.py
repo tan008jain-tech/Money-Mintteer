@@ -47,6 +47,7 @@ class SIPQuoteStream:
         self.logger = logger
         self.data_timeout_seconds = float(data_timeout_seconds)
         self.stream_factory = stream_factory or StockDataStream
+        self._subscription_lock = threading.Lock()
         self._condition = threading.Condition(threading.RLock())
         self._stream: Any | None = None
         self._thread: threading.Thread | None = None
@@ -103,6 +104,9 @@ class SIPQuoteStream:
             ask_size=ask_size,
         )
         with self._condition:
+            previous = self._quotes.get(symbol)
+            if previous is not None and record.timestamp < previous.timestamp:
+                return
             self._quotes[symbol] = record
             self._condition.notify_all()
 
@@ -124,43 +128,50 @@ class SIPQuoteStream:
         requested = self._normalise_symbols(symbols)
         if not requested:
             return
-        with self._condition:
-            if self._stop_requested:
-                raise RuntimeError("SIP quote stream has already been stopped")
-            new_symbols = tuple(symbol for symbol in requested if symbol not in self._subscribed)
-            if not new_symbols:
-                return
-            if self._stream is None:
-                self._stream = self.stream_factory(
-                    self.api_key,
-                    self.secret_key,
-                    feed=DataFeed.SIP,
-                    data_timeout=self.data_timeout_seconds,
-                )
-                self._stream.subscribe_quotes(self._handle_quote, *new_symbols)
+        # The SDK waits synchronously on the loop that also invokes _handle_quote.
+        # Serialize changes separately. Never hold the quote cache across that wait.
+        with self._subscription_lock:
+            with self._condition:
+                if self._stop_requested or self._run_finished:
+                    raise RuntimeError(f"SIP quote stream unavailable: {self._last_error or 'stopped'}")
+                new_symbols = tuple(s for s in requested if s not in self._subscribed)
+                if not new_symbols:
+                    return
+                first = self._stream is None
+                if first:
+                    self._stream = self.stream_factory(
+                        self.api_key, self.secret_key, feed=DataFeed.SIP,
+                        data_timeout=self.data_timeout_seconds,
+                    )
+                stream = self._stream
+
+            failures = []
+
+            def register():
+                try:
+                    stream.subscribe_quotes(self._handle_quote, *new_symbols)
+                except Exception as exc:
+                    failures.append(exc)
+
+            worker = threading.Thread(target=register, name="sip-subscribe", daemon=True)
+            worker.start()
+            worker.join(timeout=min(self.data_timeout_seconds, 5.0))
+            with self._condition:
+                if worker.is_alive() or failures:
+                    # A late SDK completion is ambiguous. Do not reuse this stream.
+                    self._last_error = failures[0] if failures else TimeoutError("SIP subscription timed out")
+                    self._run_finished = True
+                    self._condition.notify_all()
+                    raise RuntimeError("SIP subscription failed") from self._last_error
+                if self._stop_requested or self._run_finished:
+                    raise RuntimeError("SIP quote stream stopped during subscription")
                 self._subscribed.update(new_symbols)
-                self._thread = threading.Thread(
-                    target=self._run,
-                    name="money-mintter-sip-quotes",
-                    daemon=True,
-                )
-                self._thread.start()
-                self.logger.info(
-                    "[SIP Quote Stream] Starting SIP WebSocket; symbols=%s data_timeout=%.1fs",
-                    ",".join(new_symbols),
-                    self.data_timeout_seconds,
-                )
-                return
-            if self._run_finished:
-                raise RuntimeError(
-                    f"SIP quote stream is no longer running: {self._last_error or 'stream stopped'}"
-                )
-            self._stream.subscribe_quotes(self._handle_quote, *new_symbols)
-            self._subscribed.update(new_symbols)
-            self.logger.info(
-                "[SIP Quote Stream] Added quote subscriptions: %s",
-                ",".join(new_symbols),
-            )
+                if first:
+                    self._thread = threading.Thread(
+                        target=self._run, name="money-mintter-sip-quotes", daemon=True,
+                    )
+                    self._thread.start()
+            self.logger.info("[SIP Quote Stream] Subscribed %s", ",".join(new_symbols))
 
     def get_latest_quote(
         self,
@@ -213,7 +224,9 @@ class SIPQuoteStream:
             stop = getattr(stream, "stop", None)
             if callable(stop):
                 try:
-                    stop()
+                    closer = threading.Thread(target=stop, daemon=True)
+                    closer.start()
+                    closer.join(timeout=max(0.0, float(join_timeout_seconds)))
                 except Exception as exc:
                     self.logger.warning("[SIP Quote Stream] Stop signal failed: %s", exc)
         if thread is not None and thread.is_alive():

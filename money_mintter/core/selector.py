@@ -146,7 +146,7 @@ def _relative_strength_score(
     if atr is None or not isfinite(atr) or atr <= 0:
         return None
 
-    volatility_scale = (atr / stock_end) * sqrt(lookback_minutes)
+    volatility_scale = (atr / stock_start) * sqrt(lookback_minutes)
     if not isfinite(volatility_scale) or volatility_scale <= 0:
         return None
 
@@ -302,8 +302,10 @@ def select_layer4_candidates(
         activity_component = s_act if s_act is not None else 0.0
         score = (
             0.30 * activity_component
-            + 0.15 * s_rs_spy
-            + 0.10 * s_rs_sector
+            # Either tail is interesting before ICT establishes trade direction.
+            # Keep signed components for diagnostics and directional analysis.
+            + 0.15 * max(s_rs_spy, 1.0 - s_rs_spy)
+            + 0.10 * max(s_rs_sector, 1.0 - s_rs_sector)
             + 0.30 * s_location
             + 0.15 * s_move
         )

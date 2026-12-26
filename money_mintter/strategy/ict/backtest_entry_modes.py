@@ -13,6 +13,8 @@ import os, sys, time
 from datetime import datetime, timedelta, date as dt_date
 from zoneinfo import ZoneInfo
 from collections import defaultdict
+from bisect import bisect_left
+from .thresholds import derive_equity_ict_thresholds
 
 sys.path.insert(0, os.path.dirname(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "tsxapi4py", "src"))
@@ -161,6 +163,7 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
     entry_slippage = SLIP if slip is None else float(slip)
     legacy_risk_cap = max_risk is None
     risk_cap = MAX_RISK if legacy_risk_cap else float(max_risk)
+    b1_times = [bar["time_ns"] for bar in b1]
     entries = []
     used = set()
     session_shs = []
@@ -175,20 +178,23 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
             session_shs.append(pending_sh); pending_sh = None
         if pending_sl is not None:
             session_sls.append(pending_sl); pending_sl = None
-        if i > ds5 + 1:
+        if (i > ds5 + 1 and b5[i]["time_ns"] - b5[i-1]["time_ns"] == 5 * NS_MIN
+                and b5[i-1]["time_ns"] - b5[i-2]["time_ns"] == 5 * NS_MIN):
             if b5[i-1]["high"] > b5[i-2]["high"] and b5[i-1]["high"] > b5[i]["high"]:
-                pending_sh = (b5[i-1]["high"], "ses_sh")
+                pending_sh = (b5[i-1]["high"], "ses_sh", i + 1)
             if b5[i-1]["low"] < b5[i-2]["low"] and b5[i-1]["low"] < b5[i]["low"]:
-                pending_sl = (b5[i-1]["low"], "ses_sl")
+                pending_sl = (b5[i-1]["low"], "ses_sl", i + 1)
         if not in_kz(b5[i]["hour"], b5[i]["minute"], kz):
             continue
         live_levels = liq_levels + session_shs[-6:] + session_sls[-6:]
         sw_dir, sw_lvl, sw_bar = detect_sweep_at(b5, i, live_levels, lookback=12)
-        if sw_dir is None:
+        if sw_dir is None or sw_bar < ds5:
             continue
 
         disp_idx = None
         for j in range(sw_bar, min(sw_bar + 6, len(b5))):
+            if j > sw_bar and b5[j]["time_ns"] - b5[j-1]["time_ns"] != 5 * NS_MIN:
+                break
             bar = b5[j]
             body = abs(bar["close"] - bar["open"])
             rng = bar["high"] - bar["low"]
@@ -212,15 +218,25 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
         disp_ns = b5[disp_idx]["time_ns"]
         sweep_ns = b5[sw_bar]["time_ns"]
         # Find 1m bar range for the leg: ~15 bars before sweep through displacement
-        leg_b1_start = None
-        leg_b1_end = None
-        for ki in range(len(b1)):
-            if b1[ki]["time_ns"] >= sweep_ns - 15 * NS_MIN and leg_b1_start is None:
-                leg_b1_start = ki
-            if b1[ki]["time_ns"] >= disp_ns:
-                leg_b1_end = ki
-                break
-        if leg_b1_start is not None and leg_b1_end is not None and leg_b1_end > leg_b1_start + 2:
+        leg_b1_start = bisect_left(b1_times, sweep_ns - 15 * NS_MIN)
+        leg_b1_end = bisect_left(b1_times, disp_ns)
+        # Freeze thresholds at displacement close so a later scan cannot move the stop.
+        if thresholds is not None and d is not None:
+            through = bisect_left(b1_times, disp_ns + 5 * NS_MIN)
+            profile = derive_equity_ict_thresholds(
+                b1[max(0, through-15):through], b5[max(0, disp_idx-14):disp_idx+1]
+            )
+            if profile is None:
+                continue
+            thresholds = profile
+            maximum_fvg_width = profile.maximum_fvg_width
+            inversion_clearance = profile.inversion_clearance
+            stop_buffer = profile.structural_stop_buffer
+            minimum_structural_risk = profile.minimum_structural_risk
+            minimum_disp_fvg_gap = profile.minimum_fvg_gap_5m
+            entry_offset = profile.entry_offset
+        if (leg_b1_end > leg_b1_start + 2
+                and disp_ns - b1_times[leg_b1_start] == (leg_b1_end - leg_b1_start) * NS_MIN):
             leg_1m = b1[leg_b1_start:leg_b1_end]
 
             # Build N-minute bars from 1m bars in the leg
@@ -386,9 +402,12 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
         # ── disp_fvg zones (displacement FVG — created BY the displacement move) ──
         disp_end_ns = b5[disp_idx]["time_ns"] + 5 * NS_MIN
         for k in range(sw_bar, min(disp_idx + 2, len(b5) - 1)):
-            if k < 1:
+            if k <= ds5:
                 continue
             p, n = b5[k-1], b5[k+1]
+            if (b5[k]["time_ns"] - p["time_ns"] != 5 * NS_MIN
+                    or n["time_ns"] - b5[k]["time_ns"] != 5 * NS_MIN):
+                continue
             ft, fb = ((n["low"], p["high"]) if sw_dir == "bull"
                       else (p["low"], n["high"]))
             if ft - fb <= minimum_disp_fvg_gap:
@@ -411,7 +430,7 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
         for zi, z in enumerate(zones[:4]):
             if entries_from_this >= 2: break
             first_touch = None
-            for k in range(len(b1)):
+            for k in range(bisect_left(b1_times, z["ready"]), len(b1)):
                 c1 = b1[k]
                 if c1["time_ns"] < z["ready"]:
                     continue
@@ -419,7 +438,7 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                     break
                 if not in_kz(c1["hour"], c1["minute"], kz): continue
                 if sw_dir == "bull":
-                    if not (c1["low"] <= z["top"] and c1["close"] >= z["bot"]): continue
+                    if not (c1["low"] <= z["top"] and z["bot"] <= c1["close"] <= z["top"]): continue
                     # Last completed 5m bar at this 1m bar's time (for stop calc)
                     j5 = disp_idx
                     for jj in range(disp_idx + 1, de5):
@@ -428,9 +447,9 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                         else: break
                     stop_end = min(j5 + 1, len(stop_b5))
                     pl = (min(stop_b5[m]["low"]
-                          for m in range(max(disp_idx+1, sw_bar), stop_end)
+                          for m in range(sw_bar, stop_end)
                           if m < len(stop_b5))
-                          if stop_end > max(disp_idx+1, sw_bar) else c1["low"])
+                          if stop_end > sw_bar else c1["low"])
                     sp = min(sw_lvl, pl, c1["low"]) - stop_buffer
                     sp_struct = min(sw_lvl, pl) - stop_buffer
                     if thresholds is not None and abs(c1["close"] - sp) < minimum_structural_risk:
@@ -447,7 +466,7 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                     }
                     break
                 else:
-                    if not (c1["high"] >= z["bot"] and c1["close"] <= z["top"]): continue
+                    if not (c1["high"] >= z["bot"] and z["bot"] <= c1["close"] <= z["top"]): continue
                     j5 = disp_idx
                     for jj in range(disp_idx + 1, de5):
                         if jj >= len(b5): break
@@ -455,9 +474,9 @@ def gen_sweep_entries_enriched(b5, b1, ds5, de5, d, liq_levels,
                         else: break
                     stop_end = min(j5 + 1, len(stop_b5))
                     ph = (max(stop_b5[m]["high"]
-                          for m in range(max(disp_idx+1, sw_bar), stop_end)
+                          for m in range(sw_bar, stop_end)
                           if m < len(stop_b5))
-                          if stop_end > max(disp_idx+1, sw_bar) else c1["high"])
+                          if stop_end > sw_bar else c1["high"])
                     sp = max(sw_lvl, ph, c1["high"]) + stop_buffer
                     sp_struct = max(sw_lvl, ph) + stop_buffer
                     if thresholds is not None and abs(sp - c1["close"]) < minimum_structural_risk:

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import threading
+from decimal import Decimal
 from dataclasses import dataclass, field
 from datetime import datetime, date as dt_date, timezone
 from math import isfinite
@@ -10,7 +11,7 @@ from zoneinfo import ZoneInfo
 from money_mintter.domain import Side
 from money_mintter.strategy.candles import Candle
 from money_mintter.strategy.ict.adapter import (
-    adapt_market_data,
+    adapt_market_data, dt_to_ns,
     bar_trading_date,
     ICTAdapterResult,
     ICTAcquisitionResult,
@@ -18,6 +19,8 @@ from money_mintter.strategy.ict.adapter import (
 )
 from money_mintter.strategy.ict.v106_dynamic_rr_zone_entry import generate_all, get_liquidity_levels, _G, INST
 from money_mintter.strategy.ict.backtest_entry_modes import gen_sweep_entries_enriched, apply_entry_mode, MODE_CLOSE_ENTRY
+from money_mintter.strategy.ict.validity import still_actionable, remaining_levels
+from money_mintter.strategy.ict.v106_dynamic_rr_zone_entry import level_side
 from money_mintter.strategy.ict.thresholds import derive_equity_ict_thresholds
 import money_mintter.strategy.ict.backtest_entry_modes as bem
 
@@ -53,6 +56,19 @@ MAX_ICT_SIGNAL_AGE_SECONDS = 300.0
 MIN_LIQUIDITY_TARGET_REWARD_RISK = 1.10
 
 
+def clears_reward_floor(entry, stop, target, minimum=MIN_LIQUIDITY_TARGET_REWARD_RISK,
+                        min_target_pct=0.0) -> bool:
+    """Compare price distances without binary rounding at a policy boundary."""
+    prices = [Decimal(str(x)) for x in (entry, stop, target, minimum, min_target_pct)]
+    if any(not x.is_finite() for x in prices):
+        return False
+    entry, stop, target, floor, pct = prices
+    reward = abs(target - entry)
+    return (min(entry, stop, target) > 0 and (stop < entry < target or target < entry < stop)
+            and reward >= abs(entry - stop) * max(Decimal("1.10"), floor)
+            and 100 * reward >= entry * pct)
+
+
 def select_opposing_liquidity_target(
     liq_levels: Sequence[tuple[float, str]],
     side: str,
@@ -85,7 +101,7 @@ def select_opposing_liquidity_target(
                 price = float(price)
             except (TypeError, ValueError):
                 continue
-            if isfinite(price) and price > entry_price:
+            if isfinite(price) and price > entry_price and level_side(tag) != "low":
                 candidates.append((price, str(tag)))
         target = min(candidates, key=lambda item: item[0]) if candidates else None
         if target is None:
@@ -102,7 +118,7 @@ def select_opposing_liquidity_target(
                 price = float(price)
             except (TypeError, ValueError):
                 continue
-            if isfinite(price) and price < entry_price:
+            if isfinite(price) and 0 < price < entry_price and level_side(tag) != "high":
                 candidates.append((price, str(tag)))
         target = max(candidates, key=lambda item: item[0]) if candidates else None
         if target is None:
@@ -113,8 +129,11 @@ def select_opposing_liquidity_target(
 
     if not isfinite(risk) or risk <= 0 or not isfinite(reward) or reward <= 0:
         return None
-    reward_risk = reward / risk
-    if not isfinite(reward_risk) or reward_risk < minimum_reward_risk:
+    if not clears_reward_floor(entry_price, stop_price, target[0], minimum_reward_risk):
+        return None
+    ep = Decimal(str(entry_price))
+    reward_risk = float(abs(Decimal(str(target[0])) - ep) / abs(ep - Decimal(str(stop_price))))
+    if not isfinite(reward_risk):
         return None
     return target[0], target[1], reward_risk
 
@@ -266,6 +285,8 @@ class ICTExecutionInstruction:
     reward_risk: float = 0.0
     is_diagnostic: bool = field(default=False)
     layer4_score: float = 0.0
+    sweep_ns: int = 0
+    checked_through: datetime | None = None
 
 
 def generate_production_ict_signals(
@@ -285,7 +306,7 @@ def generate_production_ict_signals(
     - Calls gen_sweep_entries_enriched() ONCE per session with b5[:de5] boundary.
     - Applies MODE_CLOSE_ENTRY with zero slip (0.0) and infinite max risk (inf) without mutating globals.
     - Enforces IFVG time restriction (skip before 9:00 CT) based on final signal time.
-    - Enforces production signal freshness and preserves the confluence-derived RR from the entry-mode signal.
+    - Enforces production signal freshness and selects the nearest remaining opposing liquidity objective.
     - Enforces persistent timestamp and zone lifecycle deduplication via dedup_tracker (distinguishing discovery/generation from execution).
     """
     if as_of.tzinfo is None or as_of.utcoffset() is None:
@@ -345,6 +366,7 @@ def generate_production_ict_signals(
     future_signal_count = 0
     liquidity_target_rejections_count = 0
     liquidity_targets_selected_count = 0
+    invalidated = 0
 
     htf_levels: list[tuple[float, str]] = []
     with _ICT_LOCK:
@@ -445,7 +467,9 @@ def generate_production_ict_signals(
                 zone_top = sig["zone_top"]
                 zone_bot = sig["zone_bot"]
 
-                if dedup_tracker.is_executed(symbol, side_str, zone_type, zone_top, zone_bot):
+                sweep_ns = adapter_result.b5[raw["sw_bar"]]["time_ns"] if "sw_bar" in raw else 0
+                zone_key = f"{zone_type}:{sweep_ns}" if sweep_ns else zone_type
+                if dedup_tracker.is_executed(symbol, side_str, zone_key, zone_top, zone_bot):
                     continue
 
                 if side_str == "bull":
@@ -458,8 +482,9 @@ def generate_production_ict_signals(
                 risk_pts = sig["risk_pts"]
                 entry_price = sig["entry"]
                 stop_price = sig["stop"]
+                objectives = remaining_levels(adapter_result, d, liq, dt_to_ns(sig_time))
                 target_selection = select_opposing_liquidity_target(
-                    liq,
+                    objectives,
                     side_str,
                     entry_price,
                     stop_price,
@@ -468,6 +493,10 @@ def generate_production_ict_signals(
                     liquidity_target_rejections_count += 1
                     continue
                 target_price, target_source, reward_risk = target_selection
+                if not _allow_historical_evaluation and not still_actionable(
+                        adapter_result, raw, dt_to_ns(sig_time), dt_to_ns(as_of), stop_price, target_price):
+                    invalidated += 1
+                    continue
                 liquidity_targets_selected_count += 1
 
                 instructions.append(
@@ -489,6 +518,8 @@ def generate_production_ict_signals(
                         reward_risk=reward_risk,
                         is_diagnostic=False,
                         layer4_score=layer4_priority_score,
+                        sweep_ns=sweep_ns,
+                        checked_through=as_of.replace(second=0, microsecond=0),
                     )
                 )
 
@@ -503,6 +534,7 @@ def generate_production_ict_signals(
         diagnostics["higher_timeframe_liquidity_levels"] = len(htf_levels) if target_dates else 0
         diagnostics["raw_entries_count"] = raw_entries_count
         diagnostics["entry_mode_passes_count"] = entry_mode_passes_count
+        diagnostics["invalidated_or_gapped"] = invalidated
         diagnostics["expired_signal_count"] = expired_signal_count
         diagnostics["future_signal_count"] = future_signal_count
         diagnostics["liquidity_target_rejections_count"] = liquidity_target_rejections_count

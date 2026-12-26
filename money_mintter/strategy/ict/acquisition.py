@@ -1,7 +1,8 @@
 from __future__ import annotations
 
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
+from dataclasses import replace
 from typing import Any, Sequence
 
 from alpaca.data.historical import StockHistoricalDataClient
@@ -10,7 +11,10 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.data.enums import DataFeed
 
 from money_mintter.strategy.candles import Candle
-from money_mintter.strategy.ict.adapter import _validate_and_sort_candles, ICTAcquisitionResult, _create_verified_acquisition_result
+from money_mintter.strategy.ict.adapter import (
+    _validate_and_sort_candles, ICTAcquisitionResult, _create_verified_acquisition_result,
+    _TRUSTED_ACQUISITION_TOKEN,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -273,3 +277,31 @@ def _fetch_higher_timeframe_kwargs(
         "higher_timeframes_requested": True,
         "higher_timeframes_success": True,
     }
+
+
+def refresh_ict_market_data(fetch, client, symbol, start, end, feed, previous):
+    """Reuse same-hour history, refreshing the overlapping intraday window.
+
+    Cached results never stand in for a failed or stale update. The native
+    hourly streams are reacquired at the next hour and on every cold start.
+    """
+    if previous:
+        timestamp, snapshot = previous
+        if (timestamp.replace(minute=0, second=0, microsecond=0)
+                == end.replace(minute=0, second=0, microsecond=0)
+                and timestamp <= end and snapshot.feed == feed and snapshot.symbol == symbol
+                and snapshot.b1_success and snapshot.b5_success and snapshot.higher_timeframes_success):
+            overlap = timestamp.replace(second=0, microsecond=0) - timedelta(minutes=15)
+            delta = fetch(client, symbol, overlap, end, feed=feed, include_higher_timeframes=False)
+            if (delta._token is not _TRUSTED_ACQUISITION_TOKEN
+                    or not delta.b1_success or not delta.b5_success or not delta.b1_candles or not delta.b5_candles
+                    or delta.feed != feed or delta.symbol != symbol):
+                raise ValueError("Incomplete or mismatched intraday refresh")
+
+            def merge(old, new):
+                # Missing bars in the replacement window must stay missing.
+                return tuple(c for c in old if start <= c.timestamp < overlap) + new
+
+            return replace(snapshot, b1_candles=merge(snapshot.b1_candles, delta.b1_candles),
+                           b5_candles=merge(snapshot.b5_candles, delta.b5_candles))
+    return fetch(client, symbol, start, end, feed=feed, include_higher_timeframes=True)

@@ -44,7 +44,8 @@ class StructuralEligibilityEngine:
                 return False, "invalid_tradable_metadata", None
             tradable = tradable_value
             asset_class = str(asset.get("asset_class") or asset.get("class", "")).lower()
-            exchange = str(asset.get("exchange", "")).upper().strip()
+            exchange = asset.get("exchange", "")
+            exchange = str(getattr(exchange, "value", exchange)).upper().strip()
             name = str(asset.get("name", "")).strip()
             # Optional capability flags are informational for Layer 1. Treat
             # malformed cache values as false rather than using bool("false").
@@ -60,7 +61,8 @@ class StructuralEligibilityEngine:
             if ac_val is None and hasattr(asset, "class"):
                 ac_val = getattr(asset, "class", "")
             asset_class = str(ac_val.value if hasattr(ac_val, "value") else ac_val).lower()
-            exchange = str(getattr(asset, "exchange", "")).upper().strip()
+            exchange = getattr(asset, "exchange", "")
+            exchange = str(getattr(exchange, "value", exchange)).upper().strip()
             name = str(getattr(asset, "name", "")).strip()
             shortable = bool(getattr(asset, "shortable", False))
             fractionable = bool(getattr(asset, "fractionable", False))

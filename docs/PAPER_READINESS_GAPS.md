@@ -1,24 +1,18 @@
 # Money Mintter Paper-Readiness Gap Register
 
-Baseline reviewed: ict-rebuild at f7e1431e336e07db309851ba0413ee48539f85af (10 December 2026).
+## Audit follow-up for b382601
 
-This register separates source-code defects, implementation improvements, and acceptance tests that require real SIP/broker evidence. It is the working checklist for the current SIP-only US-equities / ICT V106 paper-readiness effort.
+These checks use synthetic bars and broker doubles. The two market-data acceptance steps below remain open.
 
-## Implemented in this change
+| Audit items | Corrected behavior | Regression coverage |
+|---|---|---|
+| A | Subscribe outside the quote lock. Bound waiting and disable an uncertain stream. | test_sip_quote_stream |
+| B–D | Reconcile signed inventory before discovery, monitor after cutoff, retry safe reads and reserve time before close. | test_audit_safety, test_session, test_outage, test_pretrade_safety |
+| E–F | Check routed OCO status and remaining shares. Separate late reporting, a completed exit and verified symbol cleanup from missing protection. | test_audit_safety, test_ict_production_integration |
+| G–J | Check the approach, wick, close, continuity, price path, level direction and US equity dates. Freeze stop padding at displacement. | test_equity_setup_validity, test_ict_adapter |
+| K–L | Re-rank after rejection, enforce the decimal R boundary and reject invalid prices and OTC enums. | test_ict_production_integration, test_equity_setup_validity, test_audit_safety |
 
-### 1. OCO protection verification
-
-**Verified gap:** the prior implementation treated an OCO response as confirmed when it reported order class OCO and at least two nested legs. It did not inspect the protective child fields.
-
-**Correction:** verify the Alpaca OCO take-profit parent and its single linked stop-loss child. Require matching symbol, closing side, filled quantity, expected TP/SL prices, DAY time-in-force, parent/child roles, and shared group ID before recording the position as protected. If the immediate response is incomplete, fetch the nested response once and verify again. A mismatch is not reported as protection success.
-
-The Alpaca SDK minimum is set to 0.45.0 so the Order model exposes the group_id/group_role fields used for this linkage check.
-
-### 2. Cross-symbol trade-slot priority
-
-**Verified behaviour gap:** Layer 4 ranked stocks using live market data, but the execution allocator preserved that stock order even when another selected symbol produced a stronger ICT setup.
-
-**Correction:** keep each symbol's instructions newest-first, then rank symbol groups by ICT confluence score first and Layer 4 candidate score second. Stable ties retain the original Layer 4 order. R:R is not used to manufacture targets or to overrule the two strategy scores.
+The one-minute check, overlapping refresh, direction-neutral shortlist and actual protected-position risk calculation need forward measurement. Track scan latency, refusals, fill quality and results by direction. An existing .env with MAX_DEEP_CANDIDATES=5 now limits the shortlist to five. Keep the same log directory on a single machine when resuming a session so the journal can suppress filled sweeps. A fresh installation has no such history.
 
 ## Agreed RR policy
 
@@ -56,12 +50,3 @@ Acceptance sequence:
 6. Observe an exit, reconcile fills/fees/order journal, and confirm the account returns flat with no orphaned orders.
 
 A passing CI suite, a generated signal, or a broker acknowledgement alone does not satisfy this acceptance test.
-
-## Deliberately not changed
-
-- The 5M setup confirmation / 1M execution split was verified in the production path and its tests; no change is needed.
-- Higher-timeframe context and emergency flatten/reconciliation were rechecked; no new defect was established.
-- Live trading mode is intentionally supported by the current configuration. It is not being reclassified as a source defect or forcibly disabled in this change. Paper mode remains the default.
-- Observer and Money Scrapper work are outside this checklist.
-- The locked strategy contract remains unchanged. The provisional 1.10R paper-test gate is recorded here as an explicit temporary policy pending validation.
-

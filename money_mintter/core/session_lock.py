@@ -1,52 +1,40 @@
 from __future__ import annotations
 
 import os
-import time
 
 
 class SessionLock:
-    """Exclusive process session lock ensuring only one live trading session runs per environment."""
+    """Local exclusive lock held until release or process exit.
+
+    Keep the file in place. Unlinking a locked file can let a second process
+    acquire a different inode under the same name. Age never overrides a holder.
+    """
     def __init__(self, path: str, stale_hours: float = 12.0) -> None:
         self.path = path
-        self.stale_hours = stale_hours
-        self._acquired = False
+        self.stale_hours = stale_hours  # retained for compatibility
+        self._fd: int | None = None
 
     def acquire(self) -> bool:
-        if os.path.exists(self.path):
-            try:
-                mtime = os.path.getmtime(self.path)
-                age_hours = (time.time() - mtime) / 3600.0
-                if age_hours < self.stale_hours:
-                    return False
-                else:
-                    os.remove(self.path)
-            except Exception:
-                try:
-                    os.remove(self.path)
-                except Exception:
-                    pass
-
-        parent = os.path.dirname(self.path)
-        if parent and not os.path.exists(parent):
-            try:
-                os.makedirs(parent, exist_ok=True)
-            except Exception:
-                pass
-
+        if self._fd is not None:
+            return False
+        fd = None
         try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
-            with os.fdopen(fd, "w") as f:
-                f.write(f"{os.getpid()}\n{time.time()}")
-            self._acquired = True
+            os.makedirs(os.path.dirname(self.path) or ".", exist_ok=True)
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o600)
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self._fd = fd
             return True
         except OSError:
+            if fd is not None:
+                os.close(fd)
             return False
 
     def release(self) -> None:
-        if self._acquired:
-            try:
-                if os.path.exists(self.path):
-                    os.remove(self.path)
-            except Exception:
-                pass
-            self._acquired = False
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None

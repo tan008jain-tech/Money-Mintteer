@@ -107,6 +107,8 @@ def test_session_lock(tmp_path):
     os.utime(lock_path, (old_time, old_time))
 
     lock4 = SessionLock(lock_path, stale_hours=12)
+    assert lock4.acquire() is False  # A live owner cannot time out.
+    lock3.release()
     assert lock4.acquire() is True
     lock4.release()
 
@@ -186,6 +188,9 @@ def test_session_trading_cycles_completed(monkeypatch):
     assert res["status"] == "completed"
     assert client.cancel_orders_calls == 0
     assert client.close_all_positions_calls == 0
+    # Startup plus 30 minute boundaries at :20, with supervision until flatten.
+    assert cycles_run == 31
+    assert current_time == t_close - timedelta(minutes=5)
 
 
 def test_early_close_flatten(monkeypatch):
@@ -473,11 +478,13 @@ def test_main_exit_codes(monkeypatch, tmp_path):
 
 def test_main_releases_lock_on_construction_failure(monkeypatch, tmp_path):
     monkeypatch.setenv("MM_LOG_DIR", str(tmp_path))
-    monkeypatch.setattr("money_mintter.core.live_bot.LiveMarketBot", lambda: (_ for _ in ()).throw(SystemExit(1)))
+    monkeypatch.setattr("money_mintter.core.live_bot.LiveMarketBot", lambda **kwargs: (_ for _ in ()).throw(SystemExit(1)))
     with pytest.raises(SystemExit):
         main()
     lock_path = tmp_path / "mm_session.lock"
-    assert not lock_path.exists()
+    retry = SessionLock(str(lock_path))
+    assert retry.acquire()
+    retry.release()
 
 
 def test_ctrl_c_interrupted(monkeypatch):
@@ -566,3 +573,29 @@ def test_clock_rollover_cannot_extend_session():
     result = bot.run_session(now_fn=lambda: now[0], sleep_fn=lambda _: None)
     assert len(calls) == 1
     assert result["status"] == "completed"
+
+
+def test_session_lock_survives_age_but_releases_on_process_exit(tmp_path):
+    import subprocess
+    import sys
+
+    path = str(tmp_path / "test.lock")
+    code = """
+import sys
+from money_mintter.core.session_lock import SessionLock
+owner = SessionLock(sys.argv[1])
+assert owner.acquire()
+print("ready", flush=True)
+sys.stdin.read()
+"""
+    with subprocess.Popen([sys.executable, "-c", code, path], stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, text=True) as owner:
+        try:
+            assert owner.stdout.readline().strip() == "ready"
+            other = SessionLock(path, stale_hours=0)
+            assert not other.acquire()
+        finally:
+            owner.kill()
+            owner.wait(timeout=10)
+    assert other.acquire()
+    other.release()

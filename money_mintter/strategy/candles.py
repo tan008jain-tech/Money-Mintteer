@@ -21,7 +21,8 @@ class Candle:
         prices = (self.open, self.high, self.low, self.close)
         if any(not isfinite(price) for price in prices):
             raise ValueError("candle prices must be finite")
-        # Volume validity is handled by Layer 4's activity-baseline fallback.\n        # Non-finite volume must not discard otherwise valid OHLC movement data.\n        if any(price <= 0 for price in prices):
+        # Layer 4 handles missing volume independently from price validation.
+        if any(price <= 0 for price in prices):
             raise ValueError("candle prices must be positive")
         if self.low > min(self.open, self.close) or self.high < max(self.open, self.close):
             raise ValueError("candle OHLC geometry is invalid")

@@ -1,6 +1,6 @@
 # Money Mintter
 
-Money Mintter is an event-driven US-equities market-scanning and Alpaca trading system with explicit **paper** and **live** account modes. The current production path uses the ICT V106 strategy integration, a layered universe-selection pipeline, guarded bracket-order execution, and session-level reconciliation.
+Money Mintter is an event-driven US-equities market-scanning and Alpaca trading system with explicit **paper** and **live** account modes. The current production path uses the ICT V106 strategy integration, a layered universe-selection pipeline, whole-share IOC entries followed by verified OCO exits, and session-level reconciliation.
 
 The default Git branch is **`ict-rebuild`**. A normal clone therefore checks out the current working line:
 
@@ -33,7 +33,7 @@ Layer 2: daily suitability using historical bars
 Validated daily pool (up to 50 symbols by default)
         |
         v
-Layer 4: intraday movement/activity ranking (up to 8 candidates)
+Layer 4: intraday movement/activity ranking (5 by default, up to 8)
         |
         v
 ICT V106 acquisition, adapter and signal generation
@@ -42,7 +42,7 @@ ICT V106 acquisition, adapter and signal generation
 Signal validation and execution-safety checks
         |
         v
-Position sizing and Alpaca paper bracket orders
+Whole-share IOC entry, then OCO exits sized to the fill
         |
         v
 Order journal, broker reconciliation and session summary
@@ -53,23 +53,23 @@ Order journal, broker reconciliation and session summary
 - **Layer 1** discovers active US-equity assets and applies structural eligibility rules. The live universe must meet `MIN_UNIVERSE_HEALTH` (default 50). A persisted Layer 1 cache is accepted only within `MAX_UNIVERSE_CACHE_AGE_HOURS` (default 24 hours).
 - **Layer 2** evaluates daily-bar suitability and returns a qualified pool up to `MAX_DAILY_POOL_SIZE` (default 50). It does not pad the pool to reach the limit. Cache compatibility includes the current universe, screening configuration and feed policy.
 - **Layer 3 market-cap filtering is not currently part of the active production path.**
-- **Layer 4** ranks the Layer 2 pool using a provisional weighted score: activity (30%), SPY relative strength (15%), sector-ETF relative strength (10%), distance from current-session VWAP (30%), and ATR-normalised movement (15%). It selects at most eight candidates and does not pad the result. Relative-strength comparisons use aligned completed SIP 1-minute bars; a missing/stale SPY benchmark blocks new candidate selection. A missing sector mapping or sector benchmark is recorded and receives a neutral sector score rather than silently using another sector. The curated mappings are maintained in `money_mintter/core/sectors.py`. These weights are research starting points, not validated optimal values.
+- **Layer 4** ranks the Layer 2 pool using a provisional weighted score: activity (30%), SPY relative strength (15%), sector-ETF relative strength (10%), distance from current-session VWAP (30%), and ATR-normalised movement (15%). It ranks the magnitude of moves relative to benchmarks in both directions and keeps the signed values for diagnostics. It filters for whole-share affordability before shortlisting up to MAX_DEEP_CANDIDATES (default five, ceiling eight). Relative-strength comparisons use aligned completed SIP 1-minute bars; a missing/stale SPY benchmark blocks new candidate selection. A missing sector mapping or sector benchmark is recorded and receives a neutral sector score rather than silently using another sector. The curated mappings are maintained in `money_mintter/core/sectors.py`. These weights are research starting points, not validated optimal values.
 - Existing positions and broker-open orders are accounted for separately from new-entry candidates.
 
-Account positions remain visible to portfolio and scanner safety checks. A symbol already held in the selected account is excluded from new entries, and existing holdings can consume the configured position capacity. This avoids mixing an existing manual holding with a new bot-managed position in the same ticker.
+Before new entries, the bot compares signed broker inventory with the order journal and checks the linked exits. Missing protection can trigger **account-wide liquidation**. Use a dedicated account. Start with a flat account and zero open orders on a fresh device.
 
 The eight-symbol Layer 4 selection cap is **not** the portfolio position limit. `MAX_OPEN_POSITIONS` defaults to five. Existing positions, open broker orders and uncertain pending submissions consume execution capacity.
 
 ### ICT V106 integration
 
-The production scanner acquires SIP 1-minute, 5-minute, 1-hour, 4-hour and Daily bars for selected symbols through Alpaca. The ICT adapter validates and orders all five native streams, rejects failed required higher-timeframe acquisition, and removes candles whose full interval has not closed at the evaluation timestamp. It derives 15-minute candles only from three aligned completed 5-minute candles. The ICT integration adds Daily/4H/1H liquidity references from prior sessions only; current-session higher-timeframe bars are excluded to prevent lookahead when several signal timestamps are evaluated in one session. Completed 5-minute sweep/displacement data confirms the setup, while 1-minute post-confirmation price action supplies entry timing and the close-entry reference. The production signal path is implemented under:
+The production scanner acquires SIP 1-minute, 5-minute, 1-hour, 4-hour and Daily bars for selected symbols through Alpaca. The ICT adapter validates and orders all five native streams, rejects failed required higher-timeframe acquisition, and removes candles whose full interval has not closed at the evaluation timestamp. It derives 15-minute candles only from three aligned completed 5-minute candles. Prior sessions supply Daily/4H/1H references. The current session contributes confirmed 15m and 1h swing targets only after the confirming candle closes. Targets must be on the opposing side and still available. The bot rejects gaps in the setup and checks for a stop or target touch through the latest completed minute before entry. Completed 5-minute sweep/displacement data confirms the setup, while 1-minute post-confirmation price action supplies entry timing and the close-entry reference. The production signal path is implemented under:
 
 - `money_mintter/strategy/ict/v106_dynamic_rr_zone_entry.py`
 - `money_mintter/strategy/ict/adapter.py`
 - `money_mintter/strategy/ict/acquisition.py`
 - `money_mintter/strategy/ict/integration.py`
 
-The production scanner requests approximately 30 calendar days of 1-minute, 5-minute, 1-hour, 4-hour and Daily data for ICT evaluation. The required 1H/4H/Daily hierarchy must be complete; a failed or empty required stream rejects that symbol's ICT analysis. Data availability and history limits depend on the Alpaca account and selected feed.
+On cold start and hourly refresh, the production scanner requests approximately 30 calendar days of 1-minute, 5-minute, 1-hour, 4-hour and Daily data for ICT evaluation. Between refreshes, the scanner replaces an overlapping 15-minute window of 1m and 5m history. A failed incremental request blocks that symbol. The required 1H/4H/Daily hierarchy must be complete; a failed or empty required stream rejects that symbol's ICT analysis. Data availability and history limits depend on the Alpaca account and selected feed.
 
 The ICT strategy is the signal-generation component. The surrounding Money Mintter code handles data acquisition, adaptation, signal lifecycle/deduplication, portfolio constraints, broker interaction and operational safety. Production ICT targets now use the nearest opposing liquidity level from the validated same-session/prior-session map; a setup is rejected when that first opposing level cannot deliver at least 1.10R. Production does not jump over a nearer liquidity level or substitute a synthetic fixed-R target. The selected source label and realised structural reward/risk are carried with the execution instruction. Production ICT price distances are derived from each symbol's completed 1-minute and 5-minute ATRs, including FVG gap/width/proximity, inversion clearance, structural stop padding, minimum risk distance and liquidity-level deduplication. Production also bypasses the legacy futures point-value/contract-count risk cap because share-based account risk is enforced by Money Mintter's equity risk engine. The ratios are provisional research starting points; they must be evaluated with out-of-sample historical data and are not claimed to be optimal. Omitting the profile retains the existing research defaults for controlled baseline comparisons. Do not treat the older `run_paper_demo.py` or legacy research strategy files as the production ICT session.
 
@@ -101,7 +101,7 @@ The production execution path validates the broker/account state and the executa
 - Side-aware execution-price deviation limited to 1% from the ICT signal entry (ask for buys, bid for sells).
 - Bid/ask spread limited to 1% of the quote midpoint.
 - Invalid, missing, stale, crossed or out-of-tolerance quotes fail closed.
-- The executable entry, stop and target must have valid directional bracket geometry and at least 1.10 reward/risk before sizing.
+- The executable entry, stop and target must have valid directional price geometry and at least 1.10 reward/risk before sizing.
 - Commission/cost estimates are included in the pre-trade checks.
 - The production ICT path enforces `MIN_ICT_SIGNAL_SCORE` (default 4 on V106's 1–8 confluence scale) before requesting an execution quote. Score 4 is the first higher-confluence tier in the existing V106 research model; this is a provisional floor and still requires equity-specific walk-forward calibration.
 - The kill switch monitors daily loss and repeated errors.
@@ -242,7 +242,7 @@ Before launching:
 
 1. Confirm `MM_TRADING_MODE`, the API credentials and `APCA_API_BASE_URL` all refer to the same environment. Keep `paper` for initial validation; set `live` only when deliberately ready for real-money execution.
 2. Confirm the account identity, buying power and positions in the Alpaca account selected by those credentials.
-3. Avoid manual trades in a symbol while Money Mintter has active exposure in that same symbol; Alpaca aggregates the account's position by symbol, so concurrent manual trades make share ownership ambiguous.
+3. Keep this account dedicated to one bot instance. A lock in the local log directory cannot coordinate two laptops or two separate log directories.
 4. Confirm `ALPACA_HISTORICAL_FEED=sip`, `ALPACA_REALTIME_FEED=sip` and `ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK=false`; verify the account has the required real-time SIP entitlement before starting a session.
 5. Confirm the machine has a reliable internet connection and will remain awake for the session.
 6. Run the test suite and review any failures before starting the bot.
@@ -256,16 +256,16 @@ From the repository root, with the virtual environment active:
 python run_live_market.py
 ~~~
 
-This is the production session entry point. It initializes the Alpaca client for the environment selected by `MM_TRADING_MODE`, discovers and validates the universe, scans candidates, evaluates ICT signals and submits eligible bracket orders to that account.
+The session checks broker exposure before discovery. A qualifying order uses a marketable limit with immediate-or-cancel (IOC) duration. After an entry fills, the bot separately requests a linked take-profit and stop-loss pair (OCO) for the filled shares. This creates a brief exposure window. Verify support for both order types on the selected paper account.
 
 **Start timing matters.** The session uses Alpaca's market clock. If the market is closed and the next open is more than `MAX_WAIT_FOR_OPEN_MINUTES` away (45 minutes by default), the run is skipped. Start during regular US-equity hours or no more than 45 minutes before the next open. The scheduler uses US market time and the broker clock; do not hard-code a UTC or India-local opening time because daylight-saving changes shift the local conversion.
 
 ### 5.3 What happens during a session
 
-- The bot runs its scan/execution cycle around completed 5-minute bar boundaries.
-- New entries stop at `NO_NEW_ENTRIES_MINUTES_BEFORE_CLOSE` (30 minutes before the scheduled close by default).
+- The bot checks each minute, normally 20 seconds after the boundary. Setup confirmation still requires completed 5m bars. A new 1m close during a scan requires revalidation before submission.
+- New entries stop at `NO_NEW_ENTRIES_MINUTES_BEFORE_CLOSE` (30 minutes before close by default). Account and exit monitoring continue until liquidation.
 - The session attempts to flatten positions `FLATTEN_MINUTES_BEFORE_CLOSE` (5 minutes before close by default).
-- After cleanup, the bot takes a fresh broker account snapshot and verifies that Money Mintter-owned orders and filled exposure are reconciled. Unrelated account holdings and orders may remain.
+- Completion requires a fresh broker snapshot with zero open orders and positions. If cleanup is incomplete, check the dedicated account immediately.
 - The process then exits and releases its session lock.
 
 Keep the terminal open. A normal `Ctrl+C` while trading is active invokes an emergency-cleanup attempt, but do not use interruption as the normal end-of-day procedure. A forced process termination, machine shutdown or network failure can prevent cleanup from completing. Always verify positions and orders in Alpaca after an abnormal shutdown.
@@ -279,7 +279,7 @@ The current runner uses these exit codes:
 | `0` | Session completed, or market was closed and the run was skipped |
 | `2` | Session halted by a safety condition |
 | `3` | Session error or end-of-session flatten could not be verified as complete |
-| `4` | A fresh session lock already exists; another session may be running |
+| `4` | Another local session holds the lock or the lock file cannot be accessed |
 | `130` | Session interrupted by the user |
 
 A skipped session is not a completed trading session. A halted, interrupted or error result requires log review. If the terminal reports remaining positions, `UNKNOWN`, or an incomplete flatten, open the selected Alpaca account dashboard immediately, reconcile open orders and positions, and close anything that remains before restarting Money Mintter.
@@ -301,6 +301,9 @@ Use `python run_live_market.py` for the actual Alpaca-backed session. Paper or l
 | `MIN_UNIVERSE_HEALTH` | `50` | Minimum healthy Layer 1 symbol count |
 | `MAX_UNIVERSE_CACHE_AGE_HOURS` | `24` | Maximum accepted Layer 1 cache age |
 | `MAX_DAILY_POOL_SIZE` | `50` | Maximum Layer 2 qualified symbols |
+| `MAX_DEEP_CANDIDATES` | `5` | Maximum ICT candidates per scan, capped at eight |
+| `MIN_REWARD_RISK` | `0` | Optional stricter execution floor above 1.10R |
+| `MIN_TARGET_PCT` | `0` | Minimum reward distance as a percentage of entry price |
 | `MAX_OPEN_POSITIONS` | `5` | Maximum occupied execution slots |
 | `RISK_PER_TRADE_PCT` | `0.50` | Per-trade risk as a percentage |
 | `MAX_PORTFOLIO_RISK_PCT` | `2.0` | Maximum portfolio risk as a percentage |
@@ -315,7 +318,7 @@ Use `python run_live_market.py` for the actual Alpaca-backed session. Paper or l
 | `MAX_WAIT_FOR_OPEN_MINUTES` | `45` | Maximum wait for the next market open |
 | `MAX_OUTAGE_MINUTES` | `15` | Network-outage kill-switch threshold |
 
-Percentage variables are entered as percentage numbers, not decimal fractions: use `0.50` for 0.50%, not `0.005`. The executable order path also has a hard minimum reward/risk check of 1.10 after quote/price validation and bracket construction. `MIN_REWARD_RISK` is a separate optional configured gate; setting it to zero does not remove the executable 1.10 check.
+Percentage variables are entered as percentage numbers, not decimal fractions: use `0.50` for 0.50%, not `0.005`. The executable order path also has a hard minimum reward/risk check of 1.10 at quote and fill validation. `MIN_REWARD_RISK` is a separate optional configured gate; setting it to zero does not remove the executable 1.10 check.
 
 Change risk, feed and execution settings only after inspecting the code path and testing the consequence. Do not loosen protective limits solely to force more orders.
 
@@ -389,7 +392,7 @@ The session runner skips when the next market open is more than the configured w
 
 ### Session lock already exists
 
-Do not start a second instance. Verify that no Money Mintter process is still active before taking any action on the lock file. Never remove a lock file to bypass a running session.
+The lock file stays on disk. The operating system releases ownership when the process exits. Check for another process and verify access to the log directory. Never delete an active lock file.
 
 ### Positions remain after shutdown
 

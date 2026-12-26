@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from collections import OrderedDict
 import os
 import sys
 import time
@@ -27,7 +28,7 @@ from alpaca.common.exceptions import APIError
 from money_mintter.config import Settings
 from money_mintter.core.logging_storage import create_logging_file_handlers
 from money_mintter.core.sip_quote_stream import SIPQuoteStream
-from money_mintter.core.order_journal import OrderLifecycleJournal, snapshot_order, MONEY_MINTTER_CLIENT_ORDER_PREFIX, EXIT_ROLES
+from money_mintter.core.order_journal import FillReportingLag, OrderLifecycleJournal, snapshot_order, MONEY_MINTTER_CLIENT_ORDER_PREFIX, EXIT_ROLES
 from money_mintter.core.eligibility import StructuralEligibilityEngine
 from money_mintter.core.suitability import DailySuitabilityEngine
 from money_mintter.core.killswitch import KillSwitch
@@ -37,9 +38,9 @@ from money_mintter.core.selector import select_layer4_candidates
 from money_mintter.core.sectors import sector_benchmarks_for_symbols
 from money_mintter.domain import Side
 from money_mintter.strategy import Candle, LiquiditySweepReversalStrategy, MultiTimeframeSeries, StrategyConfig, Timeframe
-from money_mintter.strategy.ict.acquisition import fetch_ict_market_data
+from money_mintter.strategy.ict.acquisition import fetch_ict_market_data, refresh_ict_market_data
 from money_mintter.strategy.ict.integration import (
-    generate_production_ict_signals,
+    generate_production_ict_signals, clears_reward_floor,
     ICTDeduplicationTracker,
     ICTExecutionInstruction,
     MAX_ICT_SIGNAL_AGE_SECONDS,
@@ -93,6 +94,7 @@ def _verify_oco_protection_order(
     quantity: float,
     take_profit_price: float,
     stop_loss_price: float,
+    closed: bool = False,
 ) -> tuple[bool, str]:
     """Verify Alpaca's OCO take-profit parent and its linked stop-loss child.
 
@@ -121,16 +123,27 @@ def _verify_oco_protection_order(
         return False, "OCO take-profit side does not close the filled position"
     if _broker_order_text(order, "type") != "limit":
         return False, "OCO take-profit order type is not limit"
-    if not _broker_order_price_matches(order, "qty", quantity):
-        return False, "OCO take-profit quantity does not match the filled quantity"
+    parent_status = _broker_order_text(order, "status")
+    try:
+        size = Decimal(str(_broker_order_field(order, "qty")))
+        sold = Decimal(str(_broker_order_field(order, "filled_qty") or 0))
+        expected = Decimal(str(quantity))
+        if (not all(n.is_finite() for n in (size, sold, expected))
+                or expected <= 0 or sold < 0 or size <= 0 or sold > size):
+            return False, "invalid OCO quantities"
+    except (ValueError, InvalidOperation):
+        return False, "malformed OCO quantity"
+    if closed:
+        if size != expected:
+            return False, "closed OCO quantity mismatch"
+    elif size - sold != expected:
+        return False, "OCO take-profit quantity does not match remaining inventory"
     if not _broker_order_price_matches(order, "limit_price", take_profit_price):
         return False, "OCO take-profit price does not match the requested target"
     if _broker_order_text(order, "time_in_force") != "day":
         return False, "OCO take-profit time-in-force is not day"
 
-    active_statuses = {"new", "accepted"}
-    parent_status = _broker_order_text(order, "status")
-    if parent_status not in active_statuses:
+    if not closed and parent_status != ("partially_filled" if sold else "new"):
         return False, f"OCO take-profit is not confirmed active ({parent_status})"
 
     legs = _broker_order_field(order, "legs")
@@ -155,14 +168,26 @@ def _verify_oco_protection_order(
         return False, "OCO stop-loss side does not close the filled position"
     if _broker_order_text(stop_leg, "type") != "stop":
         return False, "OCO stop-loss child order type is not stop"
-    if not _broker_order_price_matches(stop_leg, "qty", quantity):
+    if not _broker_order_price_matches(stop_leg, "qty", expected - sold if closed and sold < expected else expected):
         return False, "OCO stop-loss quantity does not match the filled quantity"
     if not _broker_order_price_matches(stop_leg, "stop_price", stop_loss_price):
         return False, "OCO stop-loss price does not match the requested stop"
     if _broker_order_text(stop_leg, "time_in_force") != "day":
         return False, "OCO stop-loss time-in-force is not day"
     child_status = _broker_order_text(stop_leg, "status")
-    if child_status not in active_statuses:
+    if closed:
+        # Only use this path to recover a completed exit on a broker-flat symbol.
+        if parent_status == "filled" and sold == expected and child_status in {"canceled", "expired"}:
+            if Decimal(str(_broker_order_field(stop_leg, "filled_qty") or 0)) == 0:
+                return True, ""
+        if (child_status == "filled" and parent_status in {"canceled", "expired"}
+                and sold < expected and _broker_order_price_matches(stop_leg, "filled_qty", expected - sold)):
+            return True, ""
+        return False, "exit group has not settled"
+    if child_status != "new" or (
+        _broker_order_field(stop_leg, "filled_qty") is not None
+        and not _broker_order_price_matches(stop_leg, "filled_qty", 0)
+    ):
         return False, f"OCO stop-loss child is not confirmed active ({child_status})"
 
     return True, ""
@@ -453,6 +478,9 @@ class MarketScanner:
         self.stock_client = stock_client
         self.logger = logger
         self.data_feed = data_feed
+        self._ict_cache = OrderedDict()
+        self.candidate_limit = 8
+        self.affordable_price = float("inf")
         self.latest_snapshots: dict[str, MultiTimeframeSnapshot] = {}
         self._candle_cache: dict[str, list[Candle]] = {}
         self.last_scan_attempts = 0
@@ -701,7 +729,8 @@ class MarketScanner:
                 )
                 continue
             fresh_bars_dict[symbol] = list(candles)
-        bars_dict = fresh_bars_dict
+        bars_dict = {sym: bars for sym, bars in fresh_bars_dict.items()
+                     if bars[-1].close <= self.affordable_price}
 
         # Only request benchmark data when at least one candidate has enough
         # completed bars to produce an ATR-normalised movement measurement.
@@ -795,12 +824,12 @@ class MarketScanner:
             layer4_selected = select_layer4_candidates(
                 pool_input,
                 bars_dict,
-                max_candidates=8,
+                max_candidates=self.candidate_limit,
                 spy_bars=spy_bars or [],
                 sector_bars_dict=benchmark_bars_dict,
             )
         else:
-            layer4_selected = select_layer4_candidates(pool_input, bars_dict, max_candidates=8)
+            layer4_selected = select_layer4_candidates(pool_input, bars_dict, max_candidates=self.candidate_limit)
         self.last_l4_selected = len(layer4_selected)
         self.logger.info(
             f"[Layer 4 Selector] Selected {len(layer4_selected)} candidates "
@@ -928,10 +957,10 @@ class MarketScanner:
                     if start_dt.tzinfo is None:
                         start_dt = start_dt.replace(tzinfo=timezone.utc)
 
-                    acq_result = fetch_ict_market_data(
-                        self.stock_client, clean_symbol, start_dt, now_utc,
-                        feed=getattr(self.data_feed, "value", str(self.data_feed)).lower(),
-                        include_higher_timeframes=True,
+                    acq_result = refresh_ict_market_data(
+                        fetch_ict_market_data, self.stock_client, clean_symbol, start_dt, now_utc,
+                        getattr(self.data_feed, "value", str(self.data_feed)).lower(),
+                        self._ict_cache.get(clean_symbol),
                     )
                     if not (acq_result.b1_success and acq_result.b5_success):
                         self.ict_errors += 1
@@ -991,6 +1020,10 @@ class MarketScanner:
                             "executable instructions discarded"
                         )
                         continue
+                    self._ict_cache[clean_symbol] = (now_utc, acq_result)
+                    self._ict_cache.move_to_end(clean_symbol)
+                    while len(self._ict_cache) > 16:
+                        self._ict_cache.popitem(last=False)
                     self.ict_evaluation_successes += 1
 
                     b1_len = len(adapter_res.b1)
@@ -1053,6 +1086,9 @@ class LivePortfolioManager:
         self.last_flatten_errors = 0
         self._last_equity_date = None
         self.on_unprotected: Any | None = None
+        self.filled_sweeps: set[tuple[str, int]] = set()
+        self.verified_positions = {}
+        self.verified_exits: dict[str, tuple[float, float]] = {}
         self.entry_cutoff: datetime | None = None
 
     def _get_execution_quote(
@@ -1196,17 +1232,72 @@ class LivePortfolioManager:
         quote = self._get_execution_quote(symbol, side, signal_entry_price, settings)
         return quote[0] if quote is not None else None
 
+    def _confirm_exit_group(self, order, client_id, symbol, side, quantity, target, stop):
+        """Check initial and nested acknowledgements, including an intervening fill."""
+        oid = _broker_order_field(order, "id")
+        for attempt in range(4):
+            if attempt:
+                if not oid or not callable(getattr(self.trading_client, "get_order_by_id", None)):
+                    break
+                if attempt > 1:
+                    time.sleep(.10)
+                order = self.trading_client.get_order_by_id(oid, filter=GetOrderByIdRequest(nested=True))
+            if (str(_broker_order_field(order, "id")) != str(oid)
+                    or _broker_order_field(order, "client_order_id") not in (None, client_id)
+                    or not _broker_order_price_matches(order, "qty", quantity)):
+                return order, False, "OCO response identity or original quantity mismatch"
+            status = _broker_order_text(order, "status")
+            closed = False
+            expected = quantity
+            if status in {"partially_filled", "filled", "canceled", "expired"}:
+                inventory = self._broker_inventory()
+                if inventory is None:
+                    return order, False, "Missing independent broker inventory"
+                signed = inventory.get(symbol, 0)
+                if signed and (signed > 0) != (side == OrderSide.SELL):
+                    return order, False, "OCO side would increase exposure"
+                closed = not signed
+                expected = abs(signed) or quantity
+            ok, reason = _verify_oco_protection_order(
+                order, symbol=symbol, side=side, quantity=expected, closed=closed,
+                take_profit_price=target, stop_loss_price=stop,
+            )
+            if ok:
+                return order, True, ""
+            if attempt and status not in {"accepted", "pending_new", "partially_filled", "filled", "canceled"}:
+                legs = _broker_order_field(order, "legs") or []
+                if not any(_broker_order_text(leg, "status") in {"accepted", "pending_new"} for leg in legs):
+                    break
+        return order, False, reason
+
+    def _broker_inventory(self) -> dict[str, Decimal] | None:
+        fetch = getattr(self.trading_client, "get_all_positions", None)
+        if not callable(fetch):
+            return None
+        result = {}
+        for position in fetch():
+            symbol = _broker_order_text(position, "symbol").upper()
+            qty = Decimal(str(_broker_order_field(position, "qty")))
+            if not symbol or symbol in result or not qty.is_finite() or not qty:
+                raise ValueError("Unverifiable broker position")
+            result[symbol] = qty
+        return result
+
     def reconcile_order_journal(self) -> bool:
         """Reconcile tracked Alpaca orders and fills; return False when journal state is unsafe."""
         journal = getattr(self, "order_journal", None)
         if journal is None:
             return True
         self.last_order_journal_reconciliation_error = None
+        self.verified_exits.clear()
+        self.verified_positions.clear()
         try:
             events = journal.read_events()
         except Exception as exc:
             self.order_journal_healthy = False
             self.last_order_journal_reconciliation_error = exc
+            if self.on_unprotected and getattr(self, "_has_positions", False):
+                self.on_unprotected("Unable to establish protection with unreadable order journal")
             self.logger.critical(f"[Order Journal] Cannot read lifecycle journal; new entries will fail closed: {exc}")
             return False
 
@@ -1407,9 +1498,11 @@ class LivePortfolioManager:
                 entry_snapshot = latest_entry_by_order_id.get(entry_order_id) or event.get("entry_order") or {}
                 entry_side = str(entry_snapshot.get("side", "")).lower()
                 close_side = {"buy": "sell", "sell": "buy"}.get(entry_side)
+                broker_positions = self._broker_inventory()
+                remaining = None if broker_positions is None else abs(broker_positions.get(event.get("symbol"), 0))
                 verified, reason = _verify_oco_protection_order(
                     nested_protection, symbol=event.get("symbol"), side=close_side,
-                    quantity=entry_snapshot.get("filled_qty"),
+                    quantity=remaining or entry_snapshot.get("filled_qty"), closed=remaining == 0,
                     take_profit_price=event.get("take_profit_price"),
                     stop_loss_price=event.get("stop_loss_price"),
                 )
@@ -1527,6 +1620,10 @@ class LivePortfolioManager:
                     "[Order Journal] Unresolved broker intents cannot be verified without order lookup; "
                     "new entries remain disabled."
                 )
+            if self._broker_inventory():
+                self.order_journal_healthy = False
+                if self.on_unprotected:
+                    self.on_unprotected("Broker exit verification unavailable for open positions")
             return self.order_journal_healthy
 
         for order_id, previous in orders.items():
@@ -1681,12 +1778,33 @@ class LivePortfolioManager:
                 intents[event["client_order_id"]] = event
             elif kind == "protective_order_submitted":
                 confirmed[str(event.get("entry_order_id"))] = event
-        if not entries:
-            return
-        inventory = journal.owned_position_quantities()
+        filled_ids = {ev.get("client_order_id") for ev in events
+                      if ev.get("event_type") == "entry_order_finalized"
+                      and Decimal(str((ev.get("entry_order") or {}).get("filled_qty")
+                                      or ev.get("filled_qty") or 0)) > 0}
+        self.filled_sweeps.update(
+            (ev["symbol"], int(ev["sweep_ns"])) for ev in events
+            if ev.get("event_type") == "entry_intent" and ev.get("sweep_ns")
+            and ev.get("client_order_id") in filled_ids
+        )
+        # Account exposure is authoritative, including after moving to a fresh machine.
+        actual = self._broker_inventory()
+        try:
+            documented = journal.owned_position_quantities()
+        except FillReportingLag as exc:
+            if actual is None:
+                raise
+            documented = None
+            self.last_order_journal_reconciliation_error = exc
+        if actual is not None and actual != documented:
+            self.order_journal_healthy = False
+            self.logger.warning("Broker inventory and fill history differ. Blocking entries pending reconciliation.")
+        inventory = documented if actual is None else actual
         for symbol, quantity in inventory.items():
             if symbol not in entries:
-                continue
+                if actual is None:
+                    continue  # Only historical bracket records in an offline journal.
+                raise ValueError(f"{symbol}: broker exposure without a matching IOC entry")
             entry = entries[symbol]
             event = confirmed.get(str(entry["order_id"]), {})
             parent = event.get("protective_order") or {}
@@ -1701,10 +1819,31 @@ class LivePortfolioManager:
                 quantity=abs(quantity), take_profit_price=intent.get("take_profit_price"),
                 stop_loss_price=intent.get("stop_loss_price"),
             )
+            # The broker can execute an exit between the inventory and nested
+            # order reads. Require both a matching execution and a fresh position.
+            if not ok and actual is not None and _broker_order_text(order, "status") in {
+                "partially_filled", "filled", "canceled", "expired"
+            }:
+                current = self._broker_inventory().get(symbol, Decimal(0))
+                if current != quantity and (not current or current * quantity > 0):
+                    self.order_journal_healthy = False  # Reconcile fills before opening new risk.
+                    ok, reason = _verify_oco_protection_order(
+                        order, symbol=symbol, side="sell" if quantity > 0 else "buy",
+                        quantity=abs(current) or intent["requested_qty"], closed=not current,
+                        take_profit_price=intent.get("take_profit_price"),
+                        stop_loss_price=intent.get("stop_loss_price"),
+                    )
+                    quantity = current
             if (not ok or str(_broker_order_field(order, "id")) != str(parent["order_id"])
                     or str(_broker_order_field(order, "group_id")) != str(parent.get("group_id"))
                     or str(intent.get("entry_order_id")) != str(entry["order_id"])):
                 raise ValueError(f"{symbol}: invalid active OCO {reason}")
+            if not quantity:
+                continue
+            self.verified_positions[normalize_symbol(symbol)] = (
+                float(quantity), float(intent["stop_loss_price"])
+            )
+            self.verified_exits[symbol] = (float(intent["stop_loss_price"]), float(intent["take_profit_price"]))
 
     def reconcile_fee_activities(
         self,
@@ -1794,6 +1933,10 @@ class LivePortfolioManager:
 
     def fetch_account_and_positions(self) -> tuple[float, float, float, list[dict[str, Any]], list[dict[str, Any]], set[str]]:
         account = self.trading_client.get_account()
+        account_id = getattr(account, "id", None)
+        if account_id and not getattr(self, "_logged_account", False):
+            self.logger.info("Broker account ending in %s", str(account_id)[-4:])
+            self._logged_account = True
         account_cash = float(account.cash)
         account_equity = float(account.equity)
         buying_power = float(account.buying_power)
@@ -1838,8 +1981,8 @@ class LivePortfolioManager:
                     f"Alpaca position snapshot contains invalid quantity or prices for {sym}"
                 )
             side_str = "BUY" if qty > 0 else "SELL"
-            sl_price = avg_entry * 0.98 if qty > 0 else avg_entry * 1.02
-            tp_price = avg_entry * 1.05 if qty > 0 else avg_entry * 0.95
+            # The account endpoint has no order prices. Never invent protection.
+            sl_price = tp_price = None
 
             open_positions.append({
                 "symbol": sym,
@@ -1858,6 +2001,8 @@ class LivePortfolioManager:
                 "target_price": tp_price,
             })
 
+        self._has_positions = bool(open_positions)
+        self._position_snapshot = {normalize_symbol(p["symbol"]): p for p in open_positions}
         return account_cash, account_equity, buying_power, open_positions, dashboard_positions, locked_symbols
 
     def fetch_open_order_symbols(self) -> set[str]:
@@ -2192,19 +2337,18 @@ class LivePortfolioManager:
                 return -1.0
             return value if isfinite(value) else -1.0
 
-        symbol_groups = list(grouped_instructions.values())
-        for symbol_instructions in symbol_groups:
-            symbol_instructions.sort(key=_instruction_order_key, reverse=True)
-        symbol_groups.sort(
-            key=lambda group: (
-                -_priority_value(group[0], "score"),
-                -_priority_value(group[0], "layer4_score"),
-            )
-        )
-
-        ordered_instructions: list[ICTExecutionInstruction] = []
-        for symbol_instructions in symbol_groups:
-            ordered_instructions.extend(symbol_instructions)
+        def ranked_fronts():
+            # Newest first per symbol. Re-rank every fallback at its own score.
+            groups = list(grouped_instructions.values())
+            for group in groups:
+                group.sort(key=_instruction_order_key, reverse=True)
+            while groups:
+                best = max(groups, key=lambda g: (
+                    _priority_value(g[0], "score"), _priority_value(g[0], "layer4_score")
+                ))
+                yield best.pop(0)
+                if not best:
+                    groups.remove(best)
 
         max_positions = settings.max_open_positions
         slots_remaining = max(0, max_positions - len(occupied_symbols))
@@ -2215,11 +2359,19 @@ class LivePortfolioManager:
             )
             return 0
 
-        # Existing positions, broker-open orders, and uncertain pending submissions each
-        # reserve the full per-trade risk budget. This is intentionally conservative because
-        # the current broker snapshot does not provide a verified stop-risk value for every
-        # existing position/order.
-        open_risk = len(occupied_symbols) * settings.risk_per_trade_pct * account_equity
+        # Unknown orders reserve a full unit. Only verified positions use actual stop risk.
+        unit = settings.risk_per_trade_pct * account_equity
+        open_risk = 0.0
+        for symbol in occupied_symbols:
+            position = getattr(self, "_position_snapshot", {}).get(symbol)
+            verified = self.verified_positions.get(symbol)
+            if not position or not verified or position["quantity"] != abs(verified[0]):
+                open_risk += unit
+                continue
+            qty, stop = verified
+            entry = position["entry_price"]
+            slip = max(entry, stop) * settings.paper_slippage_bps / 10_000
+            open_risk += abs(qty) * (abs(entry - stop) + slip)
         available_cash = max(0.0, account_equity - max(0.0, open_exposure))
         if buying_power is not None:
             available_cash = min(available_cash, max(0.0, buying_power))
@@ -2231,8 +2383,12 @@ class LivePortfolioManager:
             f"conservative_open_risk=${open_risk:.2f} available_capital=${free_capital:.2f}"
         )
 
+        def zone_key(inst):
+            event = getattr(inst, "sweep_ns", 0)
+            return f"{inst.zone_type}:{event}" if event else inst.zone_type
+
         eligible: list[ICTExecutionInstruction] = []
-        for inst in ordered_instructions:
+        for inst in ranked_fronts():
             signal_time = getattr(inst, "timestamp", None)
             if (
                 not isinstance(signal_time, datetime)
@@ -2269,7 +2425,7 @@ class LivePortfolioManager:
             if not norm_sym or "/" in sym:
                 self.logger.info(f"Skipping {sym}: unsupported or empty symbol")
                 continue
-            if norm_sym in occupied_symbols:
+            if norm_sym in occupied_symbols or (sym, getattr(inst, "sweep_ns", 0)) in self.filled_sweeps:
                 continue
             if bar_time is not None and processed_signals is not None and (norm_sym, bar_time) in processed_signals:
                 continue
@@ -2297,8 +2453,8 @@ class LivePortfolioManager:
 
             side_str = "bull" if inst.side is Side.BUY else "bear"
             if dedup_tracker is not None and (
-                dedup_tracker.is_executed(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
-                or dedup_tracker.is_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
+                dedup_tracker.is_executed(sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot)
+                or dedup_tracker.is_pending(sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot)
             ):
                 continue
 
@@ -2322,8 +2478,12 @@ class LivePortfolioManager:
         attempted_symbols: set[str] = set()
         halt_batch = False
 
-        def entry_allowed(signal_time):
+        def entry_allowed(instruction):
+            signal_time = instruction.timestamp
             now = execution_now + timedelta(seconds=time.monotonic() - batch_start)
+            checked = getattr(instruction, "checked_through", None)
+            if checked is not None and now >= checked + timedelta(minutes=1):
+                return False  # A further 1m close must be checked for invalidation.
             cutoff = self.entry_cutoff
             return (0 <= (now - signal_time).total_seconds() < MAX_ICT_SIGNAL_AGE_SECONDS
                     and (cutoff is None or now < cutoff))
@@ -2340,6 +2500,17 @@ class LivePortfolioManager:
                 continue
             signal_entry_price = float(inst.entry_price)
             side_val = inst.side
+            if side_val is Side.SELL:
+                try:
+                    asset = self.trading_client.get_asset(sym)
+                    account = self.trading_client.get_account()
+                    if (asset.tradable is not True or asset.shortable is not True
+                            or asset.easy_to_borrow is not True or account.shorting_enabled is not True):
+                        self.logger.info("Skipping %s: short or borrow unavailable", sym)
+                        continue
+                except Exception as exc:
+                    self.logger.warning("Skipping %s: short eligibility unknown: %s", sym, exc)
+                    continue
             execution_quote = self._get_execution_quote(
                 sym,
                 side_val,
@@ -2353,7 +2524,9 @@ class LivePortfolioManager:
             # Recalculate geometry and R/R from the side-aware executable quote,
             # using the same two-decimal prices that will be sent to the broker.
             curr_price = round(executable_price, 2)
-            sl_price = round(float(inst.stop_price), 2)
+            sl_price = float(Decimal(str(inst.stop_price)).quantize(
+                Decimal("0.01"), rounding=ROUND_DOWN if side_val is Side.BUY else ROUND_UP
+            ))
             tp_price = round(float(inst.target_price), 2)
             if side_val is Side.BUY:
                 valid_geometry = sl_price < curr_price < tp_price
@@ -2371,6 +2544,9 @@ class LivePortfolioManager:
             # least $0.01 above the current market price. Use the fresh SIP ask
             # as a conservative quote-side reference. Do not move the ICT stop:
             # reject this candidate before journaling or submitting an order.
+            if side_val is Side.BUY and Decimal(str(sl_price)) > Decimal(str(quote_bid)) - Decimal("0.01"):
+                self.logger.info("Skipping %s: long stop must be at least one cent below bid", sym)
+                continue
             if side_val is Side.SELL:
                 minimum_short_stop = Decimal(str(quote_ask)) + Decimal("0.01")
                 if Decimal(str(sl_price)) < minimum_short_stop:
@@ -2384,9 +2560,10 @@ class LivePortfolioManager:
             risk_per_share = abs(curr_price - sl_price)
             reward = abs(tp_price - curr_price)
             rr = reward / risk_per_share if risk_per_share > 0 else 0.0
-            if rr < 1.10:
+            if not clears_reward_floor(curr_price, sl_price, tp_price, settings.min_reward_risk,
+                                       settings.min_target_pct):
                 self.logger.info(
-                    f"Skipping {sym}: executable reward/risk={rr:.3f} below 1.10 "
+                    f"Skipping {sym}: executable reward/risk={rr:.3f} below 1.10 or configured floor "
                     "[REJECTED_EXECUTION_MIN_RR]"
                 )
                 continue
@@ -2447,7 +2624,10 @@ class LivePortfolioManager:
                     )
                     continue
 
-                qty = int(decision_obj.quantity)
+                # Avoid crossing a whole-share boundary via fractional rounding.
+                qty = min(int(decision_obj.quantity), int(notional_cap / curr_price),
+                          int((account_equity * settings.risk_per_trade_pct) /
+                              (risk_per_share + stop_slippage_buffer)))
                 if qty < 1:
                     self.logger.info(
                         f"Skipping {sym}: whole-share quantity ({qty}) < 1; "
@@ -2494,7 +2674,7 @@ class LivePortfolioManager:
                 )
 
                 alpaca_side = OrderSide.BUY if side_val is Side.BUY else OrderSide.SELL
-                if not entry_allowed(inst.timestamp):
+                if not entry_allowed(inst):
                     self.logger.info("Skipping %s after quote wait: signal expired or cutoff reached", sym)
                     continue
                 client_order_id = f"mm-ict-{uuid4().hex}"
@@ -2509,6 +2689,7 @@ class LivePortfolioManager:
                             quantity=qty,
                             signal_timestamp=inst.timestamp.isoformat(),
                             signal_timestamp_ns=inst.timestamp_ns,
+                            sweep_ns=getattr(inst, "sweep_ns", 0),
                             signal_entry_price=signal_entry_price,
                             executable_reference_price=curr_price,
                             estimated_round_trip_cost_per_share_usd=(
@@ -2562,11 +2743,11 @@ class LivePortfolioManager:
                 )
                 side_str = "bull" if side_val is Side.BUY else "bear"
                 if dedup_tracker is not None:
-                    dedup_tracker.mark_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
+                    dedup_tracker.mark_pending(sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot)
 
-                if not entry_allowed(inst.timestamp):
+                if not entry_allowed(inst):
                     if dedup_tracker is not None:
-                        dedup_tracker.clear_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
+                        dedup_tracker.clear_pending(sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot)
                     if journal is not None:
                         journal.append("entry_submission_aborted", client_order_id=client_order_id,
                                        symbol=sym, reason="expired_or_cutoff")
@@ -2576,7 +2757,7 @@ class LivePortfolioManager:
                 reserve_slot = False
                 reservation_qty = float(qty)
                 reservation_price = curr_price
-                reservation_risk = decision_obj.capital_at_risk
+                reservation_risk = qty * (risk_per_share + stop_slippage_buffer)
 
                 submitted_order = self.trading_client.submit_order(order_req)
                 acknowledged = True
@@ -2653,6 +2834,8 @@ class LivePortfolioManager:
                 def _emergency_flatten_filled(
                     filled_quantity: float,
                     reason: str,
+                    *,
+                    verify_flat: bool = False,
                 ) -> bool:
                     close_side = (
                         OrderSide.SELL if alpaca_side is OrderSide.BUY else OrderSide.BUY
@@ -2686,6 +2869,25 @@ class LivePortfolioManager:
                                     client_order_id=emergency_client_order_id,
                                 ),
                             )
+                        if verify_flat:
+                            # Only a proven local exit may avoid account-wide escalation.
+                            oid = _broker_order_field(emergency_order, "id")
+                            if not oid:
+                                return False
+                            for attempt in range(5):
+                                result = self.trading_client.get_order_by_id(oid)
+                                if (str(_broker_order_field(result, "id")) == str(oid)
+                                        and _broker_order_text(result, "symbol").upper() == sym
+                                        and _broker_order_text(result, "side") == close_side.value
+                                        and _broker_order_text(result, "status") == "filled"
+                                        and _broker_order_price_matches(result, "filled_qty", filled_quantity)):
+                                    inventory = self._broker_inventory()
+                                    if (inventory is not None and sym not in inventory
+                                            and norm_sym not in self.fetch_open_order_symbols()):
+                                        return True
+                                if attempt < 4:
+                                    time.sleep(.10)
+                            return False
                         return True
                     except Exception as emergency_error:
                         self.logger.critical(
@@ -2730,6 +2932,9 @@ class LivePortfolioManager:
                         terminal=entry_terminal,
                     )
 
+                if filled_quantity > 0 and getattr(inst, "sweep_ns", 0):
+                    self.filled_sweeps.add((sym, inst.sweep_ns))
+
                 if not entry_terminal:
                     reason_msg = (
                         f"IOC entry status remains non-terminal for {sym} "
@@ -2760,7 +2965,7 @@ class LivePortfolioManager:
                         )
                     if dedup_tracker is not None:
                         dedup_tracker.clear_pending(
-                            sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot
+                            sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot
                         )
                     continue
                 elif not isfinite(fill_average_price) or fill_average_price <= 0:
@@ -2820,7 +3025,9 @@ class LivePortfolioManager:
                             f"average fill {fill_average_price:.4f} exceeded the marketable limit "
                             f"{entry_limit_price:.2f}"
                         )
-                    elif not geometry_valid or not isfinite(actual_reward_risk) or actual_reward_risk < 1.10:
+                    elif (not geometry_valid or not isfinite(actual_reward_risk)
+                          or not clears_reward_floor(fill_average_price, sl_price, tp_price,
+                                                     settings.min_reward_risk, settings.min_target_pct)):
                         invalid_fill_reason = (
                             f"actual fill geometry/RR invalid: entry={fill_average_price:.4f}, "
                             f"stop={sl_price:.2f}, target={tp_price:.2f}, "
@@ -2837,7 +3044,21 @@ class LivePortfolioManager:
                         )
 
                     if invalid_fill_reason is not None:
-                        _emergency_flatten_filled(filled_quantity, invalid_fill_reason)
+                        economic_exit = (fill_within_limit and geometry_valid and not cost_gate_passed
+                                         and filled_quantity < qty and clears_reward_floor(
+                                             fill_average_price, sl_price, tp_price,
+                                             settings.min_reward_risk, settings.min_target_pct))
+                        cleaned = _emergency_flatten_filled(
+                            filled_quantity, invalid_fill_reason, verify_flat=economic_exit
+                        )
+                        if economic_exit and cleaned:
+                            if dedup_tracker is not None:
+                                dedup_tracker.mark_executed(
+                                    sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot
+                                )
+                            self.logger.warning("Uneconomic partial fill closed and verified flat for %s", sym)
+                            # Refresh cash, losses and inventory on the next cycle.
+                            break
                         _append_unprotected(
                             f"Filled quantity was emergency-flattened or remains under reconciliation: "
                             f"{invalid_fill_reason}"
@@ -2886,41 +3107,11 @@ class LivePortfolioManager:
                                 )
                                 protection_intent_persisted = True
                             protection_order = self.trading_client.submit_order(oco_request)
-                            protection_order_id = getattr(protection_order, "id", None)
-                            protection_verified, protection_verification_reason = (
-                                _verify_oco_protection_order(
-                                    protection_order,
-                                    symbol=sym,
-                                    side=exit_side,
-                                    quantity=filled_quantity,
-                                    take_profit_price=round(tp_price, 2),
-                                    stop_loss_price=round(sl_price, 2),
-                                )
+                            protection_order, protection_verified, protection_verification_reason = self._confirm_exit_group(
+                                protection_order, oco_client_order_id, sym, exit_side, filled_quantity,
+                                tp_price, sl_price,
                             )
-                            # A submit acknowledgement may omit nested legs. Fetch the
-                            # nested representation once, then verify the actual parent
-                            # and its single linked stop-loss child before calling it protected.
-                            if (
-                                not protection_verified
-                                and protection_order_id
-                                and hasattr(self.trading_client, "get_order_by_id")
-                            ):
-                                nested_protection = self.trading_client.get_order_by_id(
-                                    protection_order_id,
-                                    filter=GetOrderByIdRequest(nested=True),
-                                )
-                                protection_order = nested_protection
-                                protection_order_id = getattr(protection_order, "id", None)
-                                protection_verified, protection_verification_reason = (
-                                    _verify_oco_protection_order(
-                                        protection_order,
-                                        symbol=sym,
-                                        side=exit_side,
-                                        quantity=filled_quantity,
-                                        take_profit_price=round(tp_price, 2),
-                                        stop_loss_price=round(sl_price, 2),
-                                    )
-                                )
+                            protection_order_id = _broker_order_field(protection_order, "id")
                             protection_legs = getattr(protection_order, "legs", None) or []
                             if not protection_verified:
                                 self.logger.error(
@@ -2986,12 +3177,10 @@ class LivePortfolioManager:
                             reserve_slot = True
                             reservation_qty = filled_quantity
                             reservation_price = fill_average_price
-                            reservation_risk = decision_obj.capital_at_risk * min(
-                                1.0, filled_quantity / max(float(qty), 1.0)
-                            )
+                            reservation_risk = filled_quantity * (risk_per_share + stop_slippage_buffer)
                             if dedup_tracker is not None:
                                 dedup_tracker.mark_executed(
-                                    sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot
+                                    sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot
                                 )
                         else:
                             reason_msg = (
@@ -3065,9 +3254,7 @@ class LivePortfolioManager:
                             reserve_slot = True
                             reservation_qty = filled_quantity
                             reservation_price = fill_average_price
-                            reservation_risk = decision_obj.capital_at_risk * min(
-                                1.0, filled_quantity / max(float(qty), 1.0)
-                            )
+                            reservation_risk = filled_quantity * (risk_per_share + stop_slippage_buffer)
 
                 if reserve_slot:
                     occupied_symbols.add(norm_sym)
@@ -3097,7 +3284,7 @@ class LivePortfolioManager:
                                 f"[Order Journal] Could not persist rejection for {client_order_id}: {journal_exc}"
                             )
                     if dedup_tracker is not None:
-                        dedup_tracker.clear_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
+                        dedup_tracker.clear_pending(sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot)
                     self.logger.info(f"Broker definitively rejected {sym}; no slot/risk reservation retained.")
                 elif submission_attempted:
                     halt_batch = True
@@ -3133,7 +3320,7 @@ class LivePortfolioManager:
                     if bar_time is not None and processed_signals is not None:
                         processed_signals.add((norm_sym, bar_time))
                 elif dedup_tracker is not None:
-                    dedup_tracker.clear_pending(sym, side_str, inst.zone_type, inst.zone_top, inst.zone_bot)
+                    dedup_tracker.clear_pending(sym, side_str, zone_key(inst), inst.zone_top, inst.zone_bot)
 
         return orders_sent
 
@@ -3165,6 +3352,7 @@ class LivePortfolioManager:
         filled_close_symbols: set[str] = set()
         max_attempts = max(1, int(retries))
         attempts = 0
+        read_failures = 0
         start_time = time.monotonic()
         total_slept = 0.0
         effective_delay = max(0.1, min(float(retry_delay), 15.0))
@@ -3371,8 +3559,14 @@ class LivePortfolioManager:
                 position_symbols = _broker_position_symbols()
                 open_order_symbols = self.fetch_open_order_symbols()
                 pending_close_symbols = _pending_close_order_symbols(position_symbols)
+                read_failures = 0
             except Exception as exc:
                 self.last_flatten_errors += 1
+                read_failures += 1
+                # Only retry the read. Never repeat a close without a broker snapshot.
+                if read_failures < max_attempts and _sleep_within_deadline():
+                    self.logger.warning("Retrying liquidation snapshot after %s", exc)
+                    continue
                 self.logger.critical(
                     f"[Broker Flatten] Cannot verify Alpaca positions/orders; "
                     f"stopping without guessing: {exc}"
@@ -3398,9 +3592,6 @@ class LivePortfolioManager:
 
             if attempts >= max_attempts:
                 break
-            if attempts > 0 and not _sleep_within_deadline():
-                break
-
             attempts += 1
             self.logger.warning(
                 f"[Broker Flatten] Submitting account-wide close/cancel request "
@@ -3416,6 +3607,11 @@ class LivePortfolioManager:
                     f"[Broker Flatten] close_all_positions outcome is uncertain: {exc}; "
                     "checking broker state before any retry."
                 )
+            # Give the broker time to publish a lost acknowledgement before
+            # inspecting inventory again. Never act on a pre-sleep snapshot.
+            if not tracked_close_orders and not untrackable_close_symbols:
+                if not _sleep_within_deadline():
+                    break
 
         try:
             position_symbols = _broker_position_symbols()
@@ -3441,7 +3637,7 @@ class LivePortfolioManager:
 
 class LiveMarketBot:
     """Master Orchestrator class managing the trading lifecycle, dashboard server, and execution loops."""
-    def __init__(self) -> None:
+    def __init__(self, *, defer_discovery: bool = False) -> None:
         load_dotenv()
         self.logger = self.setup_logging()
         self.settings = Settings()
@@ -3458,7 +3654,8 @@ class LiveMarketBot:
             self.logger.critical(f"[Data Feed Policy] {message}")
             raise ValueError(message)
         self.logger.info(
-            f"[Config] gates: min_reward_risk={self.settings.min_reward_risk}, "
+            f"[Config] gates: ICT max_candidates={min(8, self.settings.max_deep_candidates)}, "
+            f"min_score={self.settings.min_ict_signal_score}, min_reward_risk={max(1.1, self.settings.min_reward_risk)}, "
             f"min_target_pct={self.settings.min_target_pct}, "
             f"min_gross_to_cost_multiple={self.settings.min_gross_to_cost_multiple}, "
             f"commission_per_order_usd={self.settings.commission_per_order_usd}, "
@@ -3514,7 +3711,8 @@ class LiveMarketBot:
         # Startup and refresh share one validated Layer 1 -> Layer 2 path.
         now_utc = datetime.now(timezone.utc)
         try:
-            self._cached_universe = self._get_or_refresh_universe(now_utc)
+            if not defer_discovery:
+                self._cached_universe = self._get_or_refresh_universe(now_utc)
         except Exception as exc:
             self.logger.critical(
                 f"[Discovery] Startup candidate discovery failed; position-management-only mode: {exc}"
@@ -3530,6 +3728,7 @@ class LiveMarketBot:
             f"historical_cross_feed_fallback={self.settings.alpaca_allow_historical_feed_fallback}"
         )
         self.scanner = MarketScanner(self.global_universe, self.stock_client, self.logger, data_feed=data_feed_enum)
+        self.scanner.candidate_limit = min(8, self.settings.max_deep_candidates)
         self.ict_dedup_tracker = ICTDeduplicationTracker()
         self.kill_switch = KillSwitch(
             max_consecutive_errors=self.settings.max_consecutive_errors,
@@ -3695,7 +3894,7 @@ class LiveMarketBot:
         logger.addHandler(sh)
         return logger
 
-    def run_cycle(self, now_utc: datetime) -> dict:
+    def run_cycle(self, now_utc: datetime, *, monitor_only: bool = False) -> dict:
         if self.kill_switch.tripped:
             self.logger.critical(f"Kill switch tripped: {self.kill_switch.reason}")
             return {"evaluated": 0, "signals": 0, "orders_sent": 0, "halted": True}
@@ -3705,6 +3904,57 @@ class LiveMarketBot:
         if self.kill_switch.tripped:
             self.logger.critical(f"Kill switch tripped: {self.kill_switch.reason}")
             return {"evaluated": 0, "signals": 0, "orders_sent": 0, "halted": True}
+
+        self.latest_state["cash"] = account_cash
+        self.latest_state["equity"] = account_equity
+        self.latest_state["open_positions"] = dashboard_positions
+
+        if not hasattr(self, '_previously_locked_symbols'):
+            self._previously_locked_symbols = set()
+
+        closed_externally = [sym for sym in self._previously_locked_symbols if sym not in locked_symbols_raw]
+        if closed_externally:
+            self.logger.info(f"[Reconciliation] Detected external closure/liquidation on Alpaca for symbols: {closed_externally}. Forcing immediate candidate refresh & lock release.")
+        self._previously_locked_symbols = set(locked_symbols_raw)
+
+        open_order_symbols = self.portfolio_manager.fetch_open_order_symbols()
+        locked_normalized = {normalize_symbol(s) for s in locked_symbols_raw} | open_order_symbols
+
+        self.portfolio_manager.reconcile_order_journal()
+        for row in dashboard_positions:
+            exits = getattr(self.portfolio_manager, "verified_exits", {}).get(row["symbol"])
+            if exits:
+                row["stop_price"], row["target_price"] = exits
+        if self.kill_switch.tripped:
+            return {"evaluated": 0, "signals": 0, "orders_sent": 0, "halted": True}
+        journal = getattr(self.portfolio_manager, "order_journal", None)
+        if journal is not None:
+            for closed_symbol in closed_externally:
+                try:
+                    classification = journal.classify_exit(closed_symbol)
+                    journal.append(
+                        "position_closure_observed",
+                        symbol=closed_symbol,
+                        exit_classification=classification,
+                    )
+                    self.logger.info(
+                        f"[Order Journal] Position closure observed for {closed_symbol}: "
+                        f"exit_classification={classification}"
+                    )
+                except Exception as journal_exc:
+                    self.logger.warning(
+                        f"[Order Journal] Could not attribute closure for {closed_symbol}: {journal_exc}"
+                    )
+
+        dedup = getattr(self, 'ict_dedup_tracker', None)
+        if dedup is not None:
+            for p_sym in list(dedup.pending_symbols):
+                if p_sym in locked_normalized:
+                    dedup.resolve_pending_to_executed_for_symbol(p_sym)
+            locked_normalized = locked_normalized | {normalize_symbol(s) for s in dedup.pending_symbols}
+
+        if monitor_only or not getattr(self.portfolio_manager, "order_journal_healthy", True):
+            return {"evaluated": 0, "signals": 0, "orders_sent": 0}
 
         # Recheck the universe at the start of each cycle, but only contact
         # discovery when the validated Layer 2 cache has expired or a prior
@@ -3734,50 +3984,6 @@ class LiveMarketBot:
             )
             if retry_due or cache_expired or no_initial_cache:
                 self._get_or_refresh_universe(now_utc)
-
-        self.latest_state["cash"] = account_cash
-        self.latest_state["equity"] = account_equity
-        self.latest_state["open_positions"] = dashboard_positions
-
-        if not hasattr(self, '_previously_locked_symbols'):
-            self._previously_locked_symbols = set()
-
-        closed_externally = [sym for sym in self._previously_locked_symbols if sym not in locked_symbols_raw]
-        if closed_externally:
-            self.logger.info(f"[Reconciliation] Detected external closure/liquidation on Alpaca for symbols: {closed_externally}. Forcing immediate candidate refresh & lock release.")
-        self._previously_locked_symbols = set(locked_symbols_raw)
-
-        open_order_symbols = self.portfolio_manager.fetch_open_order_symbols()
-        locked_normalized = {normalize_symbol(s) for s in locked_symbols_raw} | open_order_symbols
-
-        self.portfolio_manager.reconcile_order_journal()
-        if self.kill_switch.tripped:
-            return {"evaluated": 0, "signals": 0, "orders_sent": 0, "halted": True}
-        journal = getattr(self.portfolio_manager, "order_journal", None)
-        if journal is not None:
-            for closed_symbol in closed_externally:
-                try:
-                    classification = journal.classify_exit(closed_symbol)
-                    journal.append(
-                        "position_closure_observed",
-                        symbol=closed_symbol,
-                        exit_classification=classification,
-                    )
-                    self.logger.info(
-                        f"[Order Journal] Position closure observed for {closed_symbol}: "
-                        f"exit_classification={classification}"
-                    )
-                except Exception as journal_exc:
-                    self.logger.warning(
-                        f"[Order Journal] Could not attribute closure for {closed_symbol}: {journal_exc}"
-                    )
-
-        dedup = getattr(self, 'ict_dedup_tracker', None)
-        if dedup is not None:
-            for p_sym in list(dedup.pending_symbols):
-                if p_sym in locked_normalized:
-                    dedup.resolve_pending_to_executed_for_symbol(p_sym)
-            locked_normalized = locked_normalized | {normalize_symbol(s) for s in dedup.pending_symbols}
 
         evaluated = 0
         for sym in self.global_universe:
@@ -3823,6 +4029,10 @@ class LiveMarketBot:
             )
         else:
             dedup = getattr(self, 'ict_dedup_tracker', None)
+            if isinstance(self.scanner, MarketScanner):
+                self.scanner.affordable_price = min(
+                    buying_power, account_equity * min(self.settings.max_position_pct, self.settings.max_single_position_pct)
+                )
             ict_instructions, dashboard_stocks = self.scanner.scan_universe(now_utc, locked_symbols_raw, dedup_tracker=dedup)
 
             scan_attempts = getattr(self.scanner, 'last_scan_attempts', 0)
@@ -3849,8 +4059,7 @@ class LiveMarketBot:
             if dashboard_stocks:
                 self.latest_state["analyzed_stocks"] = dashboard_stocks
 
-            minute = (now_utc.minute // 5) * 5
-            bar_time = now_utc.replace(minute=minute, second=0, microsecond=0)
+            bar_time = now_utc.replace(second=0, microsecond=0)
 
             open_exposure = sum(p.get("quantity", 0.0) * p.get("current_price", p.get("entry_price", 0.0)) for p in open_positions)
 
@@ -3933,7 +4142,7 @@ class LiveMarketBot:
             sleep_fn = time.sleep
 
         self.logger.info("==================================================")
-        self.logger.info(" PAPER TRADING SESSION ORCHESTRATION ACTIVE       ")
+        self.logger.info(" %s SESSION ORCHESTRATION ACTIVE", getattr(self.settings, "trading_mode", "unknown").upper())
         self.logger.info("==================================================")
 
         self._session_start_utc: datetime | None = None
@@ -3942,6 +4151,9 @@ class LiveMarketBot:
         orders_sent_total = 0
         errors = 0
         trading_started = False
+        close_time = None
+        last_clock_time = None
+        last_clock_sample = None
         self.latest_state["final_account_snapshot_verified"] = False
 
         def _safe_flatten(exit_reason: str = "eod_flatten") -> list[str]:
@@ -3955,9 +4167,16 @@ class LiveMarketBot:
                     self.logger.error("Unable to increment flatten error counter.")
 
             try:
+                budget = self.settings.flatten_max_wait_seconds
+                if close_time is not None and last_clock_time is not None:
+                    # Leave a margin for the final broker snapshot and request latency.
+                    seconds_left = (close_time - last_clock_time).total_seconds()
+                    if last_clock_sample is not None:
+                        seconds_left -= max(0.0, time.monotonic() - last_clock_sample)
+                    budget = min(budget, max(1, round(seconds_left) - 30))
                 res_pos = self.portfolio_manager.flatten_all(
                     sleep_fn,
-                    max_wait_seconds=self.settings.flatten_max_wait_seconds,
+                    max_wait_seconds=budget,
                     exit_reason=exit_reason,
                 )
             except Exception as exc:
@@ -4085,6 +4304,9 @@ class LiveMarketBot:
             flatten_mins = self.settings.flatten_minutes_before_close
             no_new_entries_mins = self.settings.no_new_entries_minutes_before_close
 
+            trading_started = True  # Also supervise accounts restarted after cutoff.
+            if close_time is None:
+                raise ValueError("Market clock has no close time")
             last_known_close = close_time
 
             while True:
@@ -4101,6 +4323,8 @@ class LiveMarketBot:
                     self.logger.warning(f"Failed to re-fetch clock, using last known close {last_known_close}: {exc}")
 
                 now = now_fn()
+                last_clock_time = now
+                last_clock_sample = time.monotonic()
                 close_time = last_known_close
                 flatten_at = close_time - timedelta(minutes=flatten_mins)
                 cutoff = close_time - timedelta(minutes=no_new_entries_mins)
@@ -4108,7 +4332,7 @@ class LiveMarketBot:
                 if self.kill_switch.tripped:
                     self.logger.critical(f"Kill switch tripped mid-session: {self.kill_switch.reason}")
                     remaining = _safe_flatten("emergency_cleanup")
-                    status = "halted" if remaining != ["UNKNOWN"] else "flatten_incomplete"
+                    status = "halted" if not remaining else "flatten_incomplete"
                     self._log_session_summary(status, cycles, orders_sent_total, errors)
                     return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
 
@@ -4116,15 +4340,23 @@ class LiveMarketBot:
                     break
 
                 self.portfolio_manager.entry_cutoff = cutoff
-                if now < cutoff:
-                    trading_started = True
+                if now >= cutoff:
+                    try:
+                        self.run_cycle(now, monitor_only=True)
+                    except Exception as exc:
+                        errors += 1
+                        self.logger.error("Cannot monitor open positions after cutoff: %s", exc)
+                        self.kill_switch.trip("post-cutoff supervision unavailable")
+                    if self.kill_switch.tripped:
+                        continue
+                else:
                     res = self.run_once(now)
                     cycles += 1
                     orders_sent_total += res.get("orders_sent", 0)
                     if self.kill_switch.tripped or res.get("halted", False):
                         self.logger.critical(f"Kill switch tripped: {self.kill_switch.reason if hasattr(self.kill_switch, 'reason') else 'halted'}")
                         remaining = _safe_flatten("emergency_cleanup")
-                        status = "halted" if remaining != ["UNKNOWN"] else "flatten_incomplete"
+                        status = "halted" if not remaining else "flatten_incomplete"
                         self._log_session_summary(status, cycles, orders_sent_total, errors)
                         return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
                     if res.get("error") or res.get("outage"):
@@ -4132,8 +4364,8 @@ class LiveMarketBot:
                         sleep_fn(10)
                         continue
 
-                nb = next_bar_boundary(now)
-                target = min(nb, flatten_at)
+                nb = next_bar_boundary(now, minutes=1)
+                target = min(nb, cutoff if now < cutoff else flatten_at)
                 if target > now:
                     _sleep_until(target, now_fn, sleep_fn)
 
@@ -4149,7 +4381,7 @@ class LiveMarketBot:
             remaining = []
             if trading_started:
                 remaining = _safe_flatten("emergency_cleanup")
-            status = "interrupted" if remaining != ["UNKNOWN"] else "flatten_incomplete"
+            status = "interrupted" if not remaining else "flatten_incomplete"
             self._log_session_summary(status, cycles, orders_sent_total, errors)
             return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
 
@@ -4159,7 +4391,7 @@ class LiveMarketBot:
             remaining = []
             if trading_started:
                 remaining = _safe_flatten("emergency_cleanup")
-            status = "error" if remaining != ["UNKNOWN"] else "flatten_incomplete"
+            status = "error" if not remaining else "flatten_incomplete"
             self._log_session_summary(status, cycles, orders_sent_total, errors)
             return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
 
@@ -4326,17 +4558,22 @@ def _sleep_until(target_dt: datetime, now_fn, sleep_fn) -> None:
 
 def main() -> int:
     print("==================================================")
-    print(" PAPER TRADING SESSION MODE ACTIVE                ")
+    load_dotenv()
+    print(f" {Settings().trading_mode.upper()} TRADING SESSION MODE ACTIVE")
     print("==================================================")
     lock_path = os.path.join(os.getenv("MM_LOG_DIR", "logs"), "mm_session.lock")
     lock = SessionLock(lock_path)
     if not lock.acquire():
-        print(f"Session lock acquisition failed (lock file exists and is fresh): {lock_path}")
+        print(f"Cannot acquire local session lock (another session or file access error): {lock_path}")
         return 4
 
     try:
-        bot = LiveMarketBot()
-        res = bot.run_session()
+        # Broker inventory must be checked before slow first-time discovery.
+        bot = LiveMarketBot(defer_discovery=True)
+        try:
+            res = bot.run_session()
+        finally:
+            bot.quote_stream.stop()
         status = res.get("status")
         remaining = res.get("remaining", [])
         if remaining:

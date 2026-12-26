@@ -55,73 +55,37 @@ def get_liquidity_levels(
     minimum_htf_fvg_gap: float = 2.0,
 ):
     levels = []
-    sorted_dates = sorted(all_dates)
-    d_idx = None
-    for i, dd in enumerate(sorted_dates):
-        if dd == d: d_idx = i; break
-    if d_idx is None: return levels
-    if d_idx > 0:
-        prev_d = sorted_dates[d_idx - 1]
-        if prev_d in dr5:
-            ds, de = dr5[prev_d]; pdh = pdl = None
-            for i in range(ds, de):
-                if pdh is None or b5[i]["high"] > pdh: pdh = b5[i]["high"]
-                if pdl is None or b5[i]["low"] < pdl: pdl = b5[i]["low"]
-            if pdh: levels.append((pdh, "pdh"))
-            if pdl: levels.append((pdl, "pdl"))
-    if d_idx > 1:
-        prev2_d = sorted_dates[d_idx - 2]
-        if prev2_d in dr5:
-            ds, de = dr5[prev2_d]; p2h = p2l = None
-            for i in range(ds, de):
-                if p2h is None or b5[i]["high"] > p2h: p2h = b5[i]["high"]
-                if p2l is None or b5[i]["low"] < p2l: p2l = b5[i]["low"]
-            if p2h: levels.append((p2h, "p2h"))
-            if p2l: levels.append((p2l, "p2l"))
-    if d_idx > 0:
-        prev_d = sorted_dates[d_idx - 1]
-        if prev_d in dr5:
-            ds, de = dr5[prev_d]; ah = al = None
-            for i in range(ds, de):
-                if 18 <= b5[i]["hour"] <= 23:
-                    if ah is None or b5[i]["high"] > ah: ah = b5[i]["high"]
-                    if al is None or b5[i]["low"] < al: al = b5[i]["low"]
-            if ah: levels.append((ah, "asia_h"))
-            if al: levels.append((al, "asia_l"))
-    if d in dr5:
-        ds, de = dr5[d]; lh = ll = pmh = pml = None
-        for i in range(ds, de):
-            if 0 <= b5[i]["hour"] <= 3:
-                if lh is None or b5[i]["high"] > lh: lh = b5[i]["high"]
-                if ll is None or b5[i]["low"] < ll: ll = b5[i]["low"]
-            if 4 <= b5[i]["hour"] <= 7:
-                if pmh is None or b5[i]["high"] > pmh: pmh = b5[i]["high"]
-                if pml is None or b5[i]["low"] < pml: pml = b5[i]["low"]
-        if lh: levels.append((lh, "london_h"))
-        if ll: levels.append((ll, "london_l"))
-        if pmh: levels.append((pmh, "premarket_h"))
-        if pml: levels.append((pml, "premarket_l"))
-        for i in range(ds + 2, de):
-            if b5[i]["hour"] >= 8: break
-            if b5[i]["hour"] < 4: continue
-            if i + 1 >= len(b5): break
-            if b5[i]["high"] > b5[i-1]["high"] and b5[i]["high"] > b5[i+1]["high"]:
-                levels.append((b5[i]["high"], "pre_sh"))
-            if b5[i]["low"] < b5[i-1]["low"] and b5[i]["low"] < b5[i+1]["low"]:
-                levels.append((b5[i]["low"], "pre_sl"))
-    if d_idx > 0:
-        prev_d = sorted_dates[d_idx - 1]
-        if prev_d in dr5:
-            ds, de = dr5[prev_d]; day_shs = []; day_sls = []
-            for i in range(ds + 1, de):
-                if i + 1 >= len(b5): break
-                if not (8 <= b5[i]["hour"] <= 14): continue
-                if b5[i]["high"] > b5[i-1]["high"] and b5[i]["high"] > b5[i+1]["high"]:
-                    day_shs.append(b5[i]["high"])
-                if b5[i]["low"] < b5[i-1]["low"] and b5[i]["low"] < b5[i+1]["low"]:
-                    day_sls.append(b5[i]["low"])
-            if day_shs: levels.append((max(day_shs), "prev_ses_sh"))
-            if day_sls: levels.append((min(day_sls), "prev_ses_sl"))
+    # The engine stores CT fields. A US equity session starts at 08:30 CT.
+    def minute(bar):
+        return bar["hour"] * 60 + bar["minute"]
+
+    def regular(day):
+        start, end = dr5[day]
+        return [bar for bar in b5[start:end] if 510 <= minute(bar) < 900]
+
+    sorted_dates = sorted(day for day in all_dates if day in dr5 and day <= d)
+    if d not in dr5:
+        return levels
+    d_idx = sorted_dates.index(d)
+    previous = [day for day in sorted_dates[:d_idx] if regular(day)]
+    for day, prefix in zip(reversed(previous), ("pd", "p2")):
+        bars = regular(day)
+        levels.extend([(max(b["high"] for b in bars), prefix + "h"),
+                       (min(b["low"] for b in bars), prefix + "l")])
+    ds, de = dr5[d]
+    pre = [bar for bar in b5[ds:de] if 180 <= minute(bar) < 510]
+    if pre:
+        levels.extend([(max(b["high"] for b in pre), "premarket_h"),
+                       (min(b["low"] for b in pre), "premarket_l")])
+    for bars, prefix in [(pre, "pre"), (regular(previous[-1]) if previous else [], "prev_ses")]:
+        for left, middle, right in zip(bars, bars[1:], bars[2:]):
+            if (middle["time_ns"] - left["time_ns"] != 5 * NS_MIN
+                    or right["time_ns"] - middle["time_ns"] != 5 * NS_MIN):
+                continue
+            if middle["high"] > max(left["high"], right["high"]):
+                levels.append((middle["high"], prefix + "_sh"))
+            if middle["low"] < min(left["low"], right["low"]):
+                levels.append((middle["low"], prefix + "_sl"))
     # ── 15m FVG levels (HTF key levels — Blake uses these as draw on liquidity) ──
     if os.environ.get("BACKTEST_HTF_FVG") == "1":
         # Find active 15m FVGs from yesterday + today pre-session
@@ -147,28 +111,62 @@ def get_liquidity_levels(
                             levels.append((b_prev["low"], "htf_fvg_top"))
                             levels.append((b_next["high"], "htf_fvg_bot"))
 
-    levels.sort(key=lambda x: x[0])
+    # Preserve both sides of a tight range when deduplicating nearby prices.
     deduped = []
-    for lvl, tag in levels:
-        if not deduped or abs(lvl - deduped[-1][0]) > dedup_distance:
-            deduped.append((lvl, tag))
-    return deduped
+    for side in ("high", "low", None):
+        last = None
+        for price, tag in sorted(levels, reverse=side == "low"):
+            if level_side(tag) != side:
+                continue
+            if last is None or abs(price - last) > dedup_distance:
+                deduped.append((price, tag))
+                last = price
+    return sorted(deduped)
 
-# ═══════════════════════════════════════════════════════════════
-# HELPERS
-# ═══════════════════════════════════════════════════════════════
-def detect_sweep_at(b5, idx, levels, lookback=12):
-    for i in range(idx, max(0, idx - lookback) - 1, -1):
-        if i >= len(b5): continue
-        bar = b5[i]; br = bar["high"] - bar["low"]
-        if br <= 0: continue
-        for lp, lt in levels:
-            if lp is None: continue
-            if bar["low"] < lp and bar["close"] > lp:
-                if (lp - bar["low"]) / br >= 0.1: return "bull", lp, i
-            if bar["high"] > lp and bar["close"] < lp:
-                if (bar["high"] - lp) / br >= 0.1: return "bear", lp, i
+
+def level_side(tag):
+    label = str(tag).lower()
+    if label in {"pdh", "p2h"} or label.endswith(("_h", "_sh", "_high", "_top")):
+        return "high"
+    if label in {"pdl", "p2l"} or label.endswith(("_l", "_sl", "_low", "_bot")):
+        return "low"
+    return None
+
+
+def detect_sweep_at(b5, idx, levels, lookback=12, *, minutes=5):
+    """Require an approach from the reclaimed side. Abstain on two-sided bars."""
+    for i in range(min(idx, len(b5) - 1), max(0, idx - lookback) - 1, -1):
+        bar = b5[i]
+        if i < idx and i + 1 < len(b5) and (b5[i + 1]["time_ns"] - bar["time_ns"] != minutes * NS_MIN
+                                          or b5[i + 1].get("date") != bar.get("date")):
+            break
+        width = bar["high"] - bar["low"]
+        if width <= 0:
+            continue
+        prior = bar.get("open")
+        if i and bar["time_ns"] - b5[i-1]["time_ns"] == minutes * NS_MIN:
+            prior = b5[i-1]["close"]
+        lows, highs = [], []
+        for level in levels:
+            price, tag = level[:2]
+            # Confirmed session pivots cannot qualify a sweep before they existed.
+            if price is None or (len(level) > 2 and i < level[2]):
+                continue
+            side = level_side(tag)
+            if (side != "high" and bar["low"] < price < bar["close"]
+                    and (prior is None or prior >= price) and price - bar["low"] >= .1 * width):
+                lows.append(price)
+            if (side != "low" and bar["close"] < price < bar["high"]
+                    and (prior is None or prior <= price) and bar["high"] - price >= .1 * width):
+                highs.append(price)
+        if lows and highs:
+            return None, None, None
+        if lows:
+            return "bull", min(lows), i
+        if highs:
+            return "bear", max(highs), i
     return None, None, None
+
 
 def cisd_5m(b5, idx, ds, lookback=30, recency=10):
     s = max(ds + 2, idx - lookback)
@@ -263,23 +261,10 @@ def sweep_15m(b15, dr15, d, entry_ns, liq_levels, direction, lookback=8):
             break
     if entry_idx is None: return False
 
-    # Check for sweep in recent 15m bars, stopping at gaps
-    for i in range(entry_idx, max(ds, entry_idx - lookback) - 1, -1):
-        if i >= len(b15): continue
-        if i < entry_idx:
-            if b15[i+1]["time_ns"] - b15[i]["time_ns"] != 15 * NS_MIN:
-                break
-        bar = b15[i]; br = bar["high"] - bar["low"]
-        if br <= 0: continue
-        for lp, lt in liq_levels:
-            if lp is None: continue
-            if direction == "bull":
-                if bar["low"] < lp and bar["close"] > lp:
-                    if (lp - bar["low"]) / br >= 0.1: return True
-            elif direction == "bear":
-                if bar["high"] > lp and bar["close"] < lp:
-                    if (bar["high"] - lp) / br >= 0.1: return True
-    return False
+    swept, _, _ = detect_sweep_at(
+        b15, entry_idx, liq_levels, min(lookback, entry_idx - ds), minutes=15
+    )
+    return swept == direction
 
 # ═══════════════════════════════════════════════════════════════
 # SWEEP ENTRY GENERATOR (from V104)

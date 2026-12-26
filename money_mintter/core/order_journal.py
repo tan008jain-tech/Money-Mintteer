@@ -155,6 +155,10 @@ def snapshot_order(
     return snapshot
 
 
+class FillReportingLag(ValueError):
+    """Broker execution reported before the matching activity has arrived."""
+
+
 class OrderLifecycleJournal:
     """Append-only JSONL journal for broker order and fill lifecycle events."""
 
@@ -785,7 +789,7 @@ class OrderLifecycleJournal:
                 raise ValueError(f"Invalid broker filled quantity for Money Mintter order {order_id}")
             observed_filled = observed_by_order.get(order_id, Decimal("0"))
             if expected_filled > observed_filled + tolerance:
-                raise ValueError(
+                raise FillReportingLag(
                     f"Money Mintter fills are not fully reconciled for order {order_id}: "
                     f"broker={expected_filled}, journal={observed_filled}"
                 )

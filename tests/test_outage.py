@@ -119,6 +119,7 @@ def test_outage_exceeds_max_outage_minutes():
 def test_scanner_connectivity_vs_runtime_error():
     # Breaks if scan_universe connectivity error counting or ConnectivityError raise is removed
     bot = LiveMarketBot()
+    bot.trading_client.get_all_positions = MagicMock(return_value=[])
     bot.global_universe = ["AAPL", "MSFT"]
     bot.scanner.global_universe = ["AAPL", "MSFT"]
     bot.portfolio_manager.last_equity = 100000.0
@@ -296,10 +297,11 @@ def test_main_banner_positions_open_symbol(capsys, monkeypatch):
     monkeypatch.setattr(live_bot, "SessionLock", lambda path: MockLock())
 
     class MockBot:
+        quote_stream = MagicMock()
         def run_session(self):
             return {"status": "flatten_incomplete", "cycles": 5, "orders_sent": 2, "errors": 0, "remaining": ["AAPL"]}
 
-    monkeypatch.setattr(live_bot, "LiveMarketBot", lambda: MockBot())
+    monkeypatch.setattr(live_bot, "LiveMarketBot", lambda **kw: MockBot())
 
     code = live_bot.main()
     captured = capsys.readouterr()
@@ -375,10 +377,11 @@ def test_main_banner_positions_open(capsys, monkeypatch):
     monkeypatch.setattr(live_bot, "SessionLock", lambda path: MockLock())
 
     class MockBot:
+        quote_stream = MagicMock()
         def run_session(self):
             return {"status": "flatten_incomplete", "cycles": 5, "orders_sent": 2, "errors": 0, "remaining": ["AAPL"]}
 
-    monkeypatch.setattr(live_bot, "LiveMarketBot", lambda: MockBot())
+    monkeypatch.setattr(live_bot, "LiveMarketBot", lambda **kw: MockBot())
 
     code = live_bot.main()
     captured = capsys.readouterr()
@@ -388,6 +391,9 @@ def test_main_banner_positions_open(capsys, monkeypatch):
 def test_mid_session_outage_continuation_and_flatten():
     # Breaks if run_session outage handling or final flatten execution is removed
     bot = LiveMarketBot()
+    bot.portfolio_manager.last_equity = 100000.0
+    bot.trading_client.get_all_positions = MagicMock(return_value=[])
+    bot.trading_client.get = MagicMock(return_value=[])
     
     clock = MagicMock()
     clock.is_open = True

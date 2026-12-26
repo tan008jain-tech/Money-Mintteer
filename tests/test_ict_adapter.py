@@ -320,31 +320,13 @@ def test_adapter_liquidity_levels_extraction() -> None:
     assert level_dict.get("premarket_l") == 18150.0
 
 
-def test_bar_trading_date_rollover() -> None:
-    chicago_tz = ZoneInfo("America/Chicago")
-    # 16:59 CT on Tuesday June 2, 2026 -> June 2, 2026
-    dt_1659 = datetime(2026, 6, 2, 16, 59, tzinfo=chicago_tz)
-    assert bar_trading_date(dt_1659) == dt_date(2026, 6, 2)
-
-    # 17:00 CT on Tuesday June 2, 2026 -> June 3, 2026
-    dt_1700 = datetime(2026, 6, 2, 17, 0, tzinfo=chicago_tz)
-    assert bar_trading_date(dt_1700) == dt_date(2026, 6, 3)
-
-    # 17:01 CT on Tuesday June 2, 2026 -> June 3, 2026
-    dt_1701 = datetime(2026, 6, 2, 17, 1, tzinfo=chicago_tz)
-    assert bar_trading_date(dt_1701) == dt_date(2026, 6, 3)
-
-    # Friday 17:00 CT (June 5, 2026 17:00 CT) -> Saturday June 6, 2026
-    dt_fri17 = datetime(2026, 6, 5, 17, 0, tzinfo=chicago_tz)
-    assert bar_trading_date(dt_fri17) == dt_date(2026, 6, 6)
-
-    # Saturday 17:00 CT (June 6, 2026 17:00 CT) -> Sunday June 7, 2026
-    dt_sat17 = datetime(2026, 6, 6, 17, 0, tzinfo=chicago_tz)
-    assert bar_trading_date(dt_sat17) == dt_date(2026, 6, 7)
-
-    # Sunday 17:00 CT (June 7, 2026 17:00 CT) -> Monday June 8, 2026
-    dt_sun17 = datetime(2026, 6, 7, 17, 0, tzinfo=chicago_tz)
-    assert bar_trading_date(dt_sun17) == dt_date(2026, 6, 8)
+def test_equity_trading_date_follows_new_york():
+    chicago = ZoneInfo("America/Chicago")
+    for day in (2, 5, 6, 7):
+        for hour in (16, 17, 18, 19):
+            # Friday evening never becomes a synthetic Saturday trading session.
+            assert bar_trading_date(datetime(2026, 6, day, hour, tzinfo=chicago)) == dt_date(2026, 6, day)
+    assert bar_trading_date(datetime(2026, 6, 2, 23, tzinfo=chicago)) == dt_date(2026, 6, 3)
 
 
 def test_adapter_gapped_15m_graceful_handling() -> None:
@@ -564,7 +546,7 @@ def test_exact_close_sweep_positive_and_structure_direction() -> None:
     prices = [500.0, 505.0, 502.0, 510.0, 506.0, 515.0, 508.0, 512.0, 507.0, 510.0]
     for i, p in enumerate(prices):
         bar_dt = t_start + timedelta(minutes=i * 15)
-        # Bar 9 has low sweeping pdh/level = 503.0 (low=501.0, close=504.0, range=3.0, penetration = (503-501)/3 = 0.66 >= 0.1)
+        # Bar 9 has low sweeping pdl/level = 503.0 (low=501.0, close=504.0, range=3.0, penetration = (503-501)/3 = 0.66 >= 0.1)
         low_val = 501.0 if i == 9 else p - 2.0
         close_val = 504.0 if i == 9 else p
         b15_list.append({
@@ -573,7 +555,7 @@ def test_exact_close_sweep_positive_and_structure_direction() -> None:
             "hour": 8 + (i * 15 // 60), "minute": (30 + i * 15) % 60, "date": dt_date(2026, 6, 2), "constituent_count": 3
         })
     dr15 = {dt_date(2026, 6, 2): (0, len(b15_list))}
-    liq_levels = [(503.0, "pdh")]
+    liq_levels = [(503.0, "pdl")]
 
     bar9_close_ns = b15_list[9]["time_ns"] + 15 * 60 * 1_000_000_000
     entry_before = bar9_close_ns - 1
@@ -582,6 +564,8 @@ def test_exact_close_sweep_positive_and_structure_direction() -> None:
     # Assert sweep_15m is False immediately before close and True at close
     assert sweep_15m(b15_list, dr15, dt_date(2026, 6, 2), entry_before, liq_levels, "bull") is False
     assert sweep_15m(b15_list, dr15, dt_date(2026, 6, 2), entry_at, liq_levels, "bull") is True
+
+    assert not sweep_15m(b15_list, dr15, dt_date(2026, 6, 2), entry_at, [(503.0, "pdh")], "bull")
 
     # Assert structure_15m returns exact expected direction string derived from fixture ("bear")
     struct_res = structure_15m(b15_list, dr15, dt_date(2026, 6, 2), entry_at)

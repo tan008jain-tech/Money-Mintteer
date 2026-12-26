@@ -7,7 +7,7 @@ from typing import Any, Sequence
 from math import isfinite
 
 from money_mintter.strategy.candles import Candle
-from money_mintter.strategy.timeframes import MultiTimeframeSeries
+from money_mintter.strategy.timeframes import Timeframe, _resample
 
 
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
@@ -104,14 +104,8 @@ def dt_to_ns(dt: datetime) -> int:
 
 
 def bar_trading_date(dt_chicago: datetime) -> dt_date:
-    """
-    Upstream trading date semantics:
-    If time is at or after 17:00 CT, advance trading date by one calendar day.
-    """
-    d = dt_chicago.date()
-    if dt_chicago.hour >= 17:
-        d = d + timedelta(days=1)
-    return d
+    """Use the New York equity date, including Friday post-market bars."""
+    return dt_chicago.astimezone(ZoneInfo("America/New_York")).date()
 
 
 def candle_to_ict_dict(candle: Candle) -> dict[str, Any]:
@@ -298,8 +292,8 @@ def adapt_market_data(
     # Construct b15 from filtered b5 candles using MultiTimeframeSeries infrastructure
     b15_candles = tuple()
     if filtered_b5:
-        mts = MultiTimeframeSeries.from_5m(list(filtered_b5), timezone_name="America/New_York")
-        b15_candles = _apply_lookahead_filter(mts.fifteen_minute.bars, 15, as_of)
+        buckets = _resample(filtered_b5, Timeframe.FIFTEEN_MIN, ZoneInfo("America/New_York"))
+        b15_candles = _apply_lookahead_filter(buckets.bars, 15, as_of)
 
     # Convert to ICT dictionaries
     b1_dicts = tuple(candle_to_ict_dict(c) for c in filtered_b1)
@@ -315,6 +309,8 @@ def adapt_market_data(
     b15_coverage_list = []
     filtered_b15_list = []
     
+    from bisect import bisect_left
+    starts = [c.timestamp for c in filtered_b5]
     for c15 in b15_candles:
         d15 = candle_to_ict_dict(c15)
         bucket_start = c15.timestamp
@@ -323,8 +319,8 @@ def adapt_market_data(
             bucket_start + timedelta(minutes=5),
             bucket_start + timedelta(minutes=10),
         ]
-        constituents = [c for c in filtered_b5 if bucket_start <= c.timestamp < bucket_start + timedelta(minutes=15)]
-        constituent_count = len(constituents)
+        constituent_count = (bisect_left(starts, bucket_start + timedelta(minutes=15))
+                             - bisect_left(starts, bucket_start))
         misaligned = any(ts not in b5_timestamps for ts in expected_ts) or (constituent_count != 3)
         
         status = "complete" if constituent_count == 3 and not misaligned else ("partial" if constituent_count > 0 else "unobserved")
