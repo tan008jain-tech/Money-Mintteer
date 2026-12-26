@@ -25,7 +25,8 @@ def replay(*, through=20, breach=None, gap=False, short=False, close=103):
     one.append(candle(15+shift, 104, 105, 101, close))
     for minute in range(16, through):
         one.append(candle(minute+shift, 103, 112 if breach in ("target", "both") else 104,
-                          97 if breach in ("stop", "both") else 102, 103))
+                          97 if breach in ("stop", "both") else 98.8 if breach == "zone" else 102,
+                          99 if breach == "zone" else 103))
     if short:
         one = [Candle(b.symbol, b.timestamp, 200-b.open, 200-b.low, 200-b.high, 200-b.close, b.volume)
                for b in one]
@@ -54,6 +55,9 @@ def test_confirmation_is_stable_until_consumed(short):
     assert initial.target_price == (89 if short else 111)
     for breach in ("stop", "target", "both"):
         assert not replay(short=short, breach=breach)
+    # Only a completed 5m close through the zone invalidates it before the stop.
+    assert replay(short=short, breach="zone", through=19)
+    assert not replay(short=short, breach="zone", through=20)
     assert not replay(short=short, gap=True)
     assert not replay(short=short, close=104.50, through=16)
     # A later, genuine inside close is a new confirmation.

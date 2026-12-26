@@ -642,6 +642,8 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     from money_mintter.core.live_bot import MarketScanner, ConnectivityError, LiveMarketBot, ICTDeduplicationTracker, ICTExecutionInstruction
     from money_mintter.domain import Side
     logger = logging.getLogger("test")
+    # Pin a regular-session minute outside opening warm-up, including in CI.
+    scan_time = datetime(2026, 11, 23, 16, 0, tzinfo=timezone.utc)
 
     # 1. Zero Layer 4 selections -> ict_attempts == 0, no error raised
     class MockClientZero:
@@ -650,26 +652,24 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
 
     scanner = MarketScanner(["AAPL"], MockClientZero(), logger)
     monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates=8, **kwargs: [])
-    monkeypatch.setattr(MarketScanner, "is_session_open", lambda s, n: (True, "Open"))
 
-    instructions, _ = scanner.scan_universe(datetime.now(timezone.utc), set(), strategy=None)
+    instructions, _ = scanner.scan_universe(scan_time, set(), strategy=None)
     assert scanner.ict_attempts == 0
     assert len(instructions) == 0
 
     # 2. Mixed success / failure test in actual scan_universe() path with two symbols
     class MockClientMixed:
         def get_stock_bars(self, req):
-            bars = [type("Bar", (), {"timestamp": datetime.now(timezone.utc) - timedelta(minutes=i), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000})() for i in range(100)]
-            return type("Resp", (), {"data": {"AAPL": bars, "MSFT": bars}, "next_page_token": None})()
+            bars = [type("Bar", (), {"timestamp": scan_time - timedelta(minutes=i), "open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1000})() for i in range(100)]
+            return type("Resp", (), {"data": {"AAPL": bars, "MSFT": bars, "SPY": bars}, "next_page_token": None})()
 
     scanner_mixed = MarketScanner(["AAPL", "MSFT"], MockClientMixed(), logger)
     monkeypatch.setattr("money_mintter.core.live_bot.select_layer4_candidates", lambda pool, bars, max_candidates=8, **kwargs: [type("C", (), {"symbol": "AAPL"})(), type("C", (), {"symbol": "MSFT"})()])
-    monkeypatch.setattr(MarketScanner, "is_session_open", lambda s, n: (True, "Open"))
 
     def mock_fetch(client, sym, start, end, feed="iex", **kwargs):
         if sym == "AAPL":
-            b1 = [type("C", (), {"timestamp": datetime.now(timezone.utc) - timedelta(minutes=i), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1000, "symbol": "AAPL"})() for i in range(500)]
-            b5 = [type("C", (), {"timestamp": datetime.now(timezone.utc) - timedelta(minutes=i*5), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 5000, "symbol": "AAPL"})() for i in range(200)]
+            b1 = [type("C", (), {"timestamp": scan_time - timedelta(minutes=i), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 1000, "symbol": "AAPL"})() for i in range(500)]
+            b5 = [type("C", (), {"timestamp": scan_time - timedelta(minutes=i*5), "open": 100, "high": 101, "low": 99, "close": 100, "volume": 5000, "symbol": "AAPL"})() for i in range(200)]
             return type("Acq", (), {"b1_success": True, "b5_success": True, "higher_timeframes_success": True, "b1": b1, "b5": b5, "error_message": None})()
         else:
             raise RuntimeError("MSFT fetch failed")
@@ -677,7 +677,7 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("money_mintter.core.live_bot.fetch_ict_market_data", mock_fetch)
     dummy_inst = ICTExecutionInstruction(
         symbol="AAPL", side=Side.BUY, entry_price=100.0, stop_price=98.0, target_price=105.0,
-        risk_pts=2.0, timestamp=datetime.now(timezone.utc), timestamp_ns=1000, zone_type="disp_fvg",
+        risk_pts=2.0, timestamp=scan_time, timestamp_ns=1000, zone_type="disp_fvg",
         score=1.0, zone_top=101.0, zone_bot=99.0, reason="ict_test"
     )
     def mock_generate_production_ict_signals(acq, now, **kwargs):
@@ -701,7 +701,7 @@ def test_ict_error_accounting_matrix(monkeypatch: pytest.MonkeyPatch) -> None:
         mock_generate_production_ict_signals,
     )
 
-    instructions_mixed, _ = scanner_mixed.scan_universe(datetime.now(timezone.utc), set())
+    instructions_mixed, _ = scanner_mixed.scan_universe(scan_time, set())
     assert len(instructions_mixed) == 1
     assert instructions_mixed[0].symbol == "AAPL"
     assert scanner_mixed.ict_attempts == 2

@@ -599,3 +599,20 @@ sys.stdin.read()
             owner.wait(timeout=10)
     assert other.acquire()
     other.release()
+
+
+def test_session_counts_failure_that_trips_kill_switch(monkeypatch):
+    bot = LiveMarketBot(defer_discovery=True)
+    start = datetime(2026, 11, 23, 14, 30, tzinfo=timezone.utc)
+    client = FakeTradingClient(FakeClock(True, start, start + timedelta(hours=6)))
+    bot.trading_client = client
+    bot.portfolio_manager = LivePortfolioManager(client, bot.logger)
+
+    def fail(now):
+        bot.kill_switch.record_error()
+        return {"error": True, "halted": bot.kill_switch.tripped}
+
+    monkeypatch.setattr(bot, "run_once", fail)
+    result = bot.run_session(now_fn=lambda: start, sleep_fn=lambda _: None)
+    assert result["status"] == "halted"
+    assert result["errors"] == bot.settings.max_consecutive_errors

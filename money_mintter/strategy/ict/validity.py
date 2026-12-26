@@ -24,6 +24,17 @@ def still_actionable(data, raw, entry_ns, as_of_ns, stop, target):
         if (start >= entry_ns or not intact_path(data.b5, start, as_of_ns, 5)
                 or not intact_path(data.b1, start, as_of_ns, 1)):
             return False
+    if raw.get("zt") == "disp_fvg" and "sw_bar" in raw:
+        # A confirmation is no longer executable once a later completed
+        # five-minute bar closes through the far side of its original gap.
+        step = 5 * NS_MIN
+        first = bisect_left(data.b5, entry_ns - step, key=lambda b: b["time_ns"])
+        for bar in data.b5[first:]:
+            if bar["time_ns"] + step > as_of_ns:
+                break
+            if (bar["close"] < raw["zone_bot"] if raw["side"] == "bull"
+                    else bar["close"] > raw["zone_top"]):
+                return False
     low, high = sorted((stop, target))
     first = bisect_left(data.b1, entry_ns, key=lambda b: b["time_ns"])
     for bar in data.b1[first:]:

@@ -289,6 +289,10 @@ class ICTExecutionInstruction:
     checked_through: datetime | None = None
 
 
+class InsufficientBarHistory(ValueError):
+    """Valid streams that have not reached the minimum ATR sample count."""
+
+
 def generate_production_ict_signals(
     acquisition_result: ICTAcquisitionResult,
     as_of: datetime,
@@ -346,7 +350,9 @@ def generate_production_ict_signals(
         adapter_result.b5,
     )
     if threshold_profile is None and not _allow_historical_evaluation:
-        raise ValueError(
+        too_short = min(len(adapter_result.b1), len(adapter_result.b5)) < 15
+        error_type = InsufficientBarHistory if too_short else ValueError
+        raise error_type(
             "Production ICT requires at least 15 valid completed 1m and 5m bars "
             "to derive equity-normalised thresholds."
         )

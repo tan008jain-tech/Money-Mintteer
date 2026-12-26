@@ -30,17 +30,18 @@ from money_mintter.core.logging_storage import create_logging_file_handlers
 from money_mintter.core.sip_quote_stream import SIPQuoteStream
 from money_mintter.core.order_journal import FillReportingLag, OrderLifecycleJournal, snapshot_order, MONEY_MINTTER_CLIENT_ORDER_PREFIX, EXIT_ROLES
 from money_mintter.core.eligibility import StructuralEligibilityEngine
-from money_mintter.core.suitability import DailySuitabilityEngine
+from money_mintter.core.suitability import DailyPool, DailySuitabilityEngine
 from money_mintter.core.killswitch import KillSwitch
 from money_mintter.core.risk import RiskEngine
 from money_mintter.core.session_lock import SessionLock
+from money_mintter.core.http_timeout import apply_default_timeout
 from money_mintter.core.selector import select_layer4_candidates
 from money_mintter.core.sectors import sector_benchmarks_for_symbols
 from money_mintter.domain import Side
 from money_mintter.strategy import Candle, LiquiditySweepReversalStrategy, MultiTimeframeSeries, StrategyConfig, Timeframe
 from money_mintter.strategy.ict.acquisition import fetch_ict_market_data, refresh_ict_market_data
 from money_mintter.strategy.ict.integration import (
-    generate_production_ict_signals, clears_reward_floor,
+    generate_production_ict_signals, clears_reward_floor, InsufficientBarHistory,
     ICTDeduplicationTracker,
     ICTExecutionInstruction,
     MAX_ICT_SIGNAL_AGE_SECONDS,
@@ -265,24 +266,6 @@ BAR_CLOSE_DELAY_SECONDS = 20
 HISTORY_DAYS = 30
 
 
-def apply_default_timeout(client: Any, connect: float, read: float) -> None:
-    if not hasattr(client, "_session") or client._session is None:
-        raise RuntimeError("cannot apply HTTP timeout")
-    session = client._session
-    if not hasattr(session, "request"):
-        raise RuntimeError("cannot apply HTTP timeout")
-    orig_request = session.request
-    if getattr(orig_request, "_mm_timeout_applied", False):
-        return
-
-    def wrapped_request(method, url, **kwargs):
-        kwargs.setdefault("timeout", (connect, read))
-        return orig_request(method, url, **kwargs)
-
-    wrapped_request._mm_timeout_applied = True
-    session.request = wrapped_request
-
-
 def normalize_symbol(sym: str) -> str:
     return sym.upper().replace("/", "").replace("-", "")
 
@@ -412,7 +395,7 @@ def discover_universe(trading_client: TradingClient, logger: logging.Logger, api
     requested_feed = settings.alpaca_historical_feed.upper()
     try:
         suitability_result = suitability_engine.evaluate_universe(eligible_symbols, start_time)
-        daily_pool = suitability_result.pool or []
+        daily_pool = DailyPool(suitability_result, eligible_symbols) if suitability_result.pool else []
         quarantined_count = len(suitability_result.quarantined)
         excluded_count = max(0, len(eligible_symbols) - len(daily_pool) - quarantined_count)
         actual_feed = suitability_result.actual_feed
@@ -423,7 +406,7 @@ def discover_universe(trading_client: TradingClient, logger: logging.Logger, api
         logger.error(f"[Universe Layer 2] Evaluation failed: {exc}. Checking compatible Layer 2 stale fallback.")
         cached_pool_res = suitability_engine.load_stale_fallback_pool(eligible_symbols=eligible_symbols)
         if cached_pool_res and cached_pool_res.pool:
-            daily_pool = cached_pool_res.pool
+            daily_pool = DailyPool(cached_pool_res, eligible_symbols)
             quarantined_count = len(cached_pool_res.quarantined)
             excluded_count = 0
             actual_feed = cached_pool_res.actual_feed
@@ -483,6 +466,7 @@ class MarketScanner:
         self.affordable_price = float("inf")
         self.latest_snapshots: dict[str, MultiTimeframeSnapshot] = {}
         self._candle_cache: dict[str, list[Candle]] = {}
+        self.benchmark_unavailable = False
         self.last_scan_attempts = 0
         self.last_scan_errors = 0
         self.last_scan_connectivity_errors = 0
@@ -528,49 +512,12 @@ class MarketScanner:
         cum_v = sum(c.volume for c in candles)
         return cum_pv / cum_v if cum_v > 0 else candles[-1].close
 
-    def scan_universe(self, now_utc: datetime, locked_symbols: set[str], strategy: Any = None, daily_pool: list[str] | None = None, dedup_tracker: ICTDeduplicationTracker | None = None, **kwargs: Any) -> tuple[Any, list[dict[str, Any]]]:
-        self.last_scan_attempts = 0
-        self.last_scan_errors = 0
-        self.last_scan_connectivity_errors = 0
-        self.ict_attempts = 0
-        self.ict_deferred = 0
-        self.ict_acquisition_successes = 0
-        self.ict_evaluation_successes = 0
-        self.ict_errors = 0
-        self.ict_connectivity_errors = 0
-        self.ict_raw_candidates = 0
-        self.ict_entry_mode_passes = 0
-        self.ict_instructions = 0
-
-        analyzed_candidates: list[tuple[str, float, Side | None, str, float, float, float]] = []
-        ict_instructions: list[ICTExecutionInstruction] = []
-        dashboard_stocks = []
-        locked_normalized = {normalize_symbol(s) for s in locked_symbols}
-
-        pool_input = daily_pool if daily_pool is not None else self.global_universe
-        self.last_l2_eligible = len(pool_input)
-        self.logger.info(f"Scanning Layer 2 daily asset pool ({len(pool_input)} assets) with core trading hours filtration...")
-
-        eligible_symbols = []
-        for symbol in pool_input:
-            clean_symbol = symbol.upper().strip()
-            if "/" in clean_symbol:
-                self.logger.info(f"Skipping {clean_symbol}: Unsupported symbol")
-                continue
-
-            open_status, session_msg = MarketScanner.is_session_open(clean_symbol, now_utc)
-            if not open_status:
-                self.logger.info(f"Skipping {clean_symbol}: {session_msg}")
-                continue
-
-            if normalize_symbol(clean_symbol) in locked_normalized:
-                self.logger.info(f"Retaining locked active trade slot for {clean_symbol} (Module 3.2 Slot Freezing)")
-                continue
-            eligible_symbols.append((clean_symbol, session_msg))
-
-        if now_utc.tzinfo is None:
-            now_utc = now_utc.replace(tzinfo=timezone.utc)
-
+    def _fresh_minutes(
+        self, eligible_symbols: list[tuple[str, str]], now_utc: datetime,
+        expected_last_1m_bar_start: datetime,
+    ) -> dict[str, list[Candle]]:
+        """Return sorted, closed and fresh 1m bars for a validated symbol batch."""
+        closed_cutoff = now_utc - timedelta(minutes=1)
         all_bars_data = {}
         BATCH_SIZE = 50
         for i in range(0, len(eligible_symbols), BATCH_SIZE):
@@ -586,7 +533,7 @@ class MarketScanner:
                 for sym, _ in batch:
                     cached = self._candle_cache.get(sym, [])
                     if cached:
-                        last_ts = max(c.timestamp for c in cached)
+                        last_ts = cached[-1].timestamp
                         if last_ts.tzinfo is None:
                             last_ts = last_ts.replace(tzinfo=timezone.utc)
                         symbol_start_dts.append(last_ts - timedelta(minutes=15))
@@ -654,7 +601,7 @@ class MarketScanner:
             if not symbol_bars:
                 completed_cached = [
                     c for c in cached
-                    if c.timestamp + timedelta(minutes=1) <= now_utc
+                    if c.timestamp <= closed_cutoff
                 ]
                 self._candle_cache[clean_symbol] = completed_cached
                 symbol_candles = completed_cached
@@ -680,7 +627,7 @@ class MarketScanner:
                     continue
                 completed_new_candles = [
                     c for c in new_candles
-                    if c.timestamp + timedelta(minutes=1) <= now_utc
+                    if c.timestamp <= closed_cutoff
                 ]
                 combined = {c.timestamp: c for c in cached}
                 for c in completed_new_candles:
@@ -689,48 +636,94 @@ class MarketScanner:
                 cutoff = now_utc - timedelta(days=HISTORY_DAYS + 2)
                 symbol_candles = [
                     c for c in symbol_candles
-                    if c.timestamp >= cutoff and c.timestamp + timedelta(minutes=1) <= now_utc
+                    if cutoff <= c.timestamp <= closed_cutoff
                 ]
                 self._candle_cache[clean_symbol] = symbol_candles
 
             if symbol_candles:
-                completed_candles = [
-                    c for c in symbol_candles
-                    if c.timestamp + timedelta(minutes=1) <= now_utc
-                ]
-                if completed_candles:
-                    bars_dict[clean_symbol] = completed_candles
+                bars_dict[clean_symbol] = symbol_candles
 
-        # Layer 4 is shared by both production and legacy routes. Reject stale
-        # completed 1m data before ranking so the active ICT route cannot select
-        # a candidate from an old movement burst.
-        minute = (now_utc.minute // 5) * 5
-        bar_time = now_utc.replace(minute=minute, second=0, microsecond=0)
-        expected_last_bar_start = bar_time - timedelta(minutes=5)
-        expected_last_1m_bar_start = (
-            now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)
-        )
-        fresh_bars_dict: dict[str, list[Candle]] = {}
+        fresh = {}
         for symbol, candles in bars_dict.items():
-            if not candles:
-                continue
-            latest_ts = max(
-                (
-                    candle.timestamp.replace(tzinfo=timezone.utc)
-                    if candle.timestamp.tzinfo is None
-                    else candle.timestamp.astimezone(timezone.utc)
-                )
-                for candle in candles
-            )
+            latest_ts = candles[-1].timestamp
             if latest_ts < expected_last_1m_bar_start:
                 self.logger.warning(
                     f"stale bars (Layer 4) for {symbol}: latest_1m={latest_ts}, "
                     f"expected_1m>={expected_last_1m_bar_start}; excluding before selection"
                 )
                 continue
-            fresh_bars_dict[symbol] = list(candles)
-        bars_dict = {sym: bars for sym, bars in fresh_bars_dict.items()
-                     if bars[-1].close <= self.affordable_price}
+            fresh[symbol] = candles
+        return fresh
+
+    def scan_universe(self, now_utc: datetime, locked_symbols: set[str], strategy: Any = None, daily_pool: list[str] | None = None, dedup_tracker: ICTDeduplicationTracker | None = None, **kwargs: Any) -> tuple[Any, list[dict[str, Any]]]:
+        self.benchmark_unavailable = False
+        self.last_scan_attempts = 0
+        self.last_scan_errors = 0
+        self.last_scan_connectivity_errors = 0
+        self.ict_attempts = 0
+        self.ict_deferred = 0
+        self.ict_acquisition_successes = 0
+        self.ict_evaluation_successes = 0
+        self.ict_errors = 0
+        self.ict_connectivity_errors = 0
+        self.ict_raw_candidates = 0
+        self.ict_entry_mode_passes = 0
+        self.ict_instructions = 0
+
+        analyzed_candidates: list[tuple[str, float, Side | None, str, float, float, float]] = []
+        ict_instructions: list[ICTExecutionInstruction] = []
+        dashboard_stocks = []
+        locked_normalized = {normalize_symbol(s) for s in locked_symbols}
+
+        pool_input = daily_pool if daily_pool is not None else self.global_universe
+        self.last_l2_eligible = len(pool_input)
+        self.logger.info(f"Scanning Layer 2 daily asset pool ({len(pool_input)} assets) with core trading hours filtration...")
+
+        eligible_symbols = []
+        for symbol in pool_input:
+            clean_symbol = symbol.upper().strip()
+            if "/" in clean_symbol:
+                self.logger.info(f"Skipping {clean_symbol}: Unsupported symbol")
+                continue
+
+            open_status, session_msg = MarketScanner.is_session_open(clean_symbol, now_utc)
+            if not open_status:
+                self.logger.info(f"Skipping {clean_symbol}: {session_msg}")
+                continue
+
+            if normalize_symbol(clean_symbol) in locked_normalized:
+                self.logger.info(f"Retaining locked active trade slot for {clean_symbol} (Module 3.2 Slot Freezing)")
+                continue
+            eligible_symbols.append((clean_symbol, session_msg))
+
+        if now_utc.tzinfo is None:
+            now_utc = now_utc.replace(tzinfo=timezone.utc)
+
+        minute = (now_utc.minute // 5) * 5
+        expected_last_bar_start = now_utc.replace(minute=minute, second=0, microsecond=0) - timedelta(minutes=5)
+        expected_last_1m_bar_start = now_utc.replace(second=0, microsecond=0) - timedelta(minutes=1)
+        bars_dict = self._fresh_minutes(eligible_symbols, now_utc, expected_last_1m_bar_start)
+        unaffordable = [symbol for symbol, bars in bars_dict.items()
+                        if bars[-1].close > self.affordable_price]
+        for symbol in unaffordable:
+            del bars_dict[symbol]
+        # Replace only known price exclusions. Never use the reserve to
+        # conceal a feed outage, stale bars or an unverified daily screen.
+        if unaffordable and isinstance(pool_input, DailyPool):
+            replacements = []
+            for symbol, daily_close in pool_input.reserve:
+                if not 0 < daily_close <= self.affordable_price or normalize_symbol(symbol) in locked_normalized:
+                    continue
+                is_open, message = self.is_session_open(symbol, now_utc)
+                if is_open:
+                    replacements.append((symbol, message))
+                if len(replacements) == len(unaffordable):
+                    break
+            fresh = self._fresh_minutes(replacements, now_utc, expected_last_1m_bar_start)
+            added = [sym for sym, bars in fresh.items() if bars[-1].close <= self.affordable_price]
+            bars_dict.update((sym, fresh[sym]) for sym in added)
+            pool_input = [s for s in pool_input if s not in unaffordable] + added
+            self.logger.info("[Layer 4] Unaffordable=%d replaced=%d", len(unaffordable), len(added))
 
         # Only request benchmark data when at least one candidate has enough
         # completed bars to produce an ATR-normalised movement measurement.
@@ -808,7 +801,18 @@ class MarketScanner:
                 benchmark_bars_dict = {symbol: [] for symbol in benchmark_symbols}
 
         spy_bars = benchmark_bars_dict.get("SPY", []) if can_rank_candidate else None
+        if spy_bars:
+            # A fresh final bar alone cannot establish the 15-minute
+            # relative-strength baseline. Ignore pre-open minutes.
+            latest = expected_last_1m_bar_start.astimezone(ZoneInfo("America/New_York"))
+            session_open = latest.replace(hour=9, minute=30)
+            required = min(15, int((latest - session_open).total_seconds() // 60))
+            available = {bar.timestamp for bar in spy_bars}
+            if any(expected_last_1m_bar_start - timedelta(minutes=i) not in available
+                   for i in range(required + 1)):
+                spy_bars = []
         if can_rank_candidate and not spy_bars:
+            self.benchmark_unavailable = True
             self.logger.warning(
                 "[Layer 4 Selector] Fresh SPY benchmark unavailable; rejecting new candidate selection."
             )
@@ -1054,6 +1058,17 @@ class MarketScanner:
                             "current_price": inst.entry_price,
                             "score": 1.0,
                         })
+                except InsufficientBarHistory as exc:
+                    # Fifteen 5m bars can be formed in-session by 10:45 ET.
+                    # Defer short but otherwise valid histories only until then.
+                    if dt_time(9, 30) <= ny_now.time() < dt_time(10, 45):
+                        self.ict_deferred += 1
+                        self.ict_attempts -= 1
+                        self.ict_acquisition_successes -= 1
+                        self.logger.info("[ICT] %s awaiting ATR history: %s", clean_symbol, exc)
+                    else:
+                        self.ict_errors += 1
+                        self.logger.error("[ICT] %s truncated history: %s", clean_symbol, exc)
                 except Exception as sym_ex:
                     self.ict_errors += 1
                     if is_connectivity_error(sym_ex):
@@ -3683,6 +3698,7 @@ class LiveMarketBot:
                 secret_key=secret_key or "mock_secret",
                 logger=self.logger,
                 data_timeout_seconds=60.0,
+                max_future_skew_seconds=self.settings.quote_max_future_skew_seconds,
             )
             apply_default_timeout(self.trading_client, self.settings.http_connect_timeout_seconds, self.settings.http_read_timeout_seconds)
             apply_default_timeout(self.stock_client, self.settings.http_connect_timeout_seconds, self.settings.http_read_timeout_seconds)
@@ -3769,7 +3785,7 @@ class LiveMarketBot:
         if refresh_interval_expired and not in_cooldown:
             try:
                 discovered = discover_universe(self.trading_client, self.logger, self._api_key)
-                self._cached_universe = list(discovered or [])
+                self._cached_universe = discovered if isinstance(discovered, DailyPool) else list(discovered or [])
                 self._universe_last_fetched = now_utc
                 self._universe_last_failed = None
                 try:
@@ -3983,7 +3999,16 @@ class LiveMarketBot:
                 and universe_last_fetched is None
             )
             if retry_due or cache_expired or no_initial_cache:
+                # Discovery can span hundreds of requests. Keep supervising
+                # broker exposure, and refresh only once the account is flat.
+                if open_positions or locked_normalized:
+                    self.logger.info("[Discovery] Refresh deferred while broker exposure is active")
+                    return {"evaluated": 0, "signals": 0, "orders_sent": 0}
+                started = time.monotonic()
                 self._get_or_refresh_universe(now_utc)
+                if time.monotonic() - started >= 60 - now_utc.second - now_utc.microsecond / 1e6:
+                    self.logger.info("[Discovery] Minute changed during refresh, awaiting fresh cycle")
+                    return {"evaluated": 0, "signals": 0, "orders_sent": 0}
 
         evaluated = 0
         for sym in self.global_universe:
@@ -4034,6 +4059,9 @@ class LiveMarketBot:
                     buying_power, account_equity * min(self.settings.max_position_pct, self.settings.max_single_position_pct)
                 )
             ict_instructions, dashboard_stocks = self.scanner.scan_universe(now_utc, locked_symbols_raw, dedup_tracker=dedup)
+
+            if getattr(self.scanner, "benchmark_unavailable", False) is True:
+                raise ConnectivityError("Required fresh SPY benchmark missing, monitoring only")
 
             scan_attempts = getattr(self.scanner, 'last_scan_attempts', 0)
             scan_errors = getattr(self.scanner, 'last_scan_errors', 0)
@@ -4353,14 +4381,16 @@ class LiveMarketBot:
                     res = self.run_once(now)
                     cycles += 1
                     orders_sent_total += res.get("orders_sent", 0)
+                    failed_cycle = res.get("error") or res.get("outage")
+                    if failed_cycle:
+                        errors += 1
                     if self.kill_switch.tripped or res.get("halted", False):
                         self.logger.critical(f"Kill switch tripped: {self.kill_switch.reason if hasattr(self.kill_switch, 'reason') else 'halted'}")
                         remaining = _safe_flatten("emergency_cleanup")
                         status = "halted" if not remaining else "flatten_incomplete"
                         self._log_session_summary(status, cycles, orders_sent_total, errors)
                         return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
-                    if res.get("error") or res.get("outage"):
-                        errors += 1
+                    if failed_cycle:
                         sleep_fn(10)
                         continue
 

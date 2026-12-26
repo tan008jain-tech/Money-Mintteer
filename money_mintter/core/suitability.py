@@ -6,6 +6,7 @@ import os
 import tempfile
 import hashlib
 from math import isfinite
+from time import monotonic
 from dataclasses import dataclass, asdict
 from datetime import datetime, timezone, timedelta
 from zoneinfo import ZoneInfo
@@ -17,6 +18,7 @@ from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
 from alpaca.data.enums import DataFeed
 
 from money_mintter.config import Settings
+from money_mintter.core.http_timeout import apply_default_timeout
 from money_mintter.calendar.service import ExchangeCalendarService, CalendarUnavailable
 
 
@@ -50,6 +52,32 @@ class SuitabilityResult:
     universe_signature: str
 
 
+def _rank_score(dollar_volume: float, atr_pct: float) -> float:
+    return 0.65 * min(1.0, dollar_volume / 200_000_000.0) + 0.35 * min(1.0, atr_pct / 0.05)
+
+
+class DailyPool(list[str]):
+    """Capped core list with same-screen alternatives retained in rank order."""
+
+    def __init__(self, result: SuitabilityResult, eligible: Sequence[str]) -> None:
+        super().__init__(result.pool)
+        allowed = set(eligible).difference(self, result.quarantined)
+        alternatives = []
+        for symbol, metric in getattr(result, "metrics", {}).items():
+            if (symbol not in allowed or metric.symbol != symbol or metric.status != "eligible"
+                    or metric.exclusion_reason or not isinstance(metric.data_source, str)
+                    or metric.data_source.lower() != "sip"):
+                continue
+            # Persisted JSON can deserialize into a dataclass even with
+            # invalid field types. Bad reserve data must not drop the core.
+            values = (metric.latest_close, metric.median_dollar_volume_20, metric.atr_pct)
+            if not all(type(v) in (int, float) and v > 0 and isfinite(v) for v in values):
+                continue
+            score = _rank_score(metric.median_dollar_volume_20, metric.atr_pct)
+            alternatives.append((-score, symbol, metric.latest_close))
+        self.reserve = tuple((symbol, price) for _, symbol, price in sorted(alternatives))
+
+
 class DailySuitabilityEngine:
     """Layer 2 Daily Suitability Filter for US Equities.
     Filters eligible Layer 1 symbols for price, history, liquidity, and volatility,
@@ -78,10 +106,15 @@ class DailySuitabilityEngine:
     def _get_stock_client(self) -> StockHistoricalDataClient:
         if self.stock_client is not None:
             return self.stock_client
-        return StockHistoricalDataClient(
+        client = StockHistoricalDataClient(
             api_key=self.settings.alpaca_api_key or "mock_key",
             secret_key=self.settings.alpaca_secret_key or "mock_secret",
         )
+
+        apply_default_timeout(
+            client, self.settings.http_connect_timeout_seconds, self.settings.http_read_timeout_seconds
+        )
+        return client
 
     def _compute_config_signature(self) -> str:
         cfg_str = (
@@ -425,6 +458,9 @@ class DailySuitabilityEngine:
         fetch_failed = True
         actual_feed_used = requested_feed_label
 
+        # Bound the whole batch sequence too. Never rank a partial universe
+        # if the outage budget expires between or during requests.
+        deadline = monotonic() + 60 * self.settings.max_outage_minutes
         for attempt_feed in feeds_to_try:
             current_feed_label = "SIP" if attempt_feed == DataFeed.SIP else "IEX"
             all_bars_data = {}
@@ -443,7 +479,11 @@ class DailySuitabilityEngine:
                         end=now_utc - timedelta(minutes=15),
                         feed=attempt_feed,
                     )
+                    if monotonic() >= deadline:
+                        raise TimeoutError("Daily discovery deadline reached")
                     resp = client.get_stock_bars(req)
+                    if monotonic() >= deadline:
+                        raise TimeoutError("Daily discovery deadline reached")
                     resp_data = getattr(resp, "data", {}) or {}
                     for sym_key, bars in resp_data.items():
                         if isinstance(sym_key, (list, tuple)):
@@ -723,9 +763,7 @@ class DailySuitabilityEngine:
                 )
                 continue
 
-            liq_score = min(1.0, median_dv / 200_000_000.0)
-            vol_score = min(1.0, atr_pct / 0.05)
-            suitability_score = 0.65 * liq_score + 0.35 * vol_score
+            suitability_score = _rank_score(median_dv, atr_pct)
 
             eligible_candidates.append((sym, suitability_score, median_dv))
             metrics[sym] = SymbolSuitabilityMetrics(

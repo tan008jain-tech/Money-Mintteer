@@ -268,3 +268,31 @@ def test_unresponsive_subscription_fails_closed():
     finally:
         gate.set()
         client.stop()
+
+
+def test_newer_bad_markets_invalidate_and_require_fresh_recovery():
+    client = SIPQuoteStream("x", "y", logging.getLogger())
+    client._subscribed.add("ABC")
+    now = datetime.now(timezone.utc)
+
+    def push(ts, bid, ask):
+        asyncio.run(client._handle_quote(dict(symbol="ABC", timestamp=ts,
+                                               bid_price=bid, ask_price=ask)))
+
+    def read():
+        return client.get_latest_quote("ABC", max_age_seconds=10, wait_seconds=0)
+
+    for bid, ask in [(101, 100), (100, 100), (0, 0), ("bad", 101), (99, float("nan"))]:
+        push(now, 99, 100)
+        assert read() is not None
+        push(now, bid, ask)
+        push(now - timedelta(seconds=1), 99, 100)
+        assert read() is None
+
+    push(now, 99, 100)
+    push(now + timedelta(hours=1), 99, 100)
+    assert read() is None
+    push(now, 100, 101)
+    assert read().bid_price == 100
+    push(now - timedelta(seconds=1), 0, 0)
+    assert read().bid_price == 100

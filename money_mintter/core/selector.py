@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, time as dt_time, timedelta, timezone
 from math import isfinite, sqrt
@@ -8,7 +9,6 @@ from zoneinfo import ZoneInfo
 
 from money_mintter.strategy.candles import Candle
 from money_mintter.core.movement import (
-    compute_q1,
     compute_q3,
     compute_wilder_atr_14,
     is_same_session,
@@ -90,6 +90,7 @@ def compute_median_volume_baseline(
 def _relative_strength_score(
     stock_bars: Sequence[Candle],
     benchmark_bars: Sequence[Candle],
+    *, atr: float | None = None,
 ) -> float | None:
     """Score same-window stock outperformance, volatility-normalised to [0, 1].
 
@@ -101,7 +102,9 @@ def _relative_strength_score(
     if len(stock_bars) < 15 or len(benchmark_bars) < 15:
         return None
 
-    stock_by_time = {_utc_timestamp(bar.timestamp): bar for bar in stock_bars}
+    # The selector supplies sorted, deduplicated one-minute candles.
+    window = _RELATIVE_STRENGTH_LOOKBACK_MAX_MINUTES + 1
+    stock_by_time = {_utc_timestamp(bar.timestamp): bar for bar in stock_bars[-window:]}
     benchmark_by_time = {_utc_timestamp(bar.timestamp): bar for bar in benchmark_bars}
     if not stock_by_time:
         return None
@@ -142,7 +145,8 @@ def _relative_strength_score(
 
     stock_return = stock_end / stock_start - 1.0
     benchmark_return = benchmark_end / benchmark_start - 1.0
-    atr = compute_wilder_atr_14(stock_bars, len(stock_bars) - 1)
+    if atr is None:
+        atr = compute_wilder_atr_14(stock_bars, len(stock_bars) - 1)
     if atr is None or not isfinite(atr) or atr <= 0:
         return None
 
@@ -160,7 +164,7 @@ def _relative_strength_score(
     return 0.5 + 0.5 * (z_score / (1.0 + abs(z_score)))
 
 
-def _session_vwap_location_score(bars: Sequence[Candle]) -> float | None:
+def _session_vwap_location_score(bars: Sequence[Candle], *, atr: float | None = None) -> float | None:
     """Reward prices near the current regular-session VWAP, not already stretched."""
     if len(bars) < 15:
         return None
@@ -171,7 +175,9 @@ def _session_vwap_location_score(bars: Sequence[Candle]) -> float | None:
     weighted_price = 0.0
     total_volume = 0.0
 
-    for bar in bars:
+    session_open = datetime.combine(session_date, _REGULAR_OPEN, tzinfo=_NEW_YORK)
+    first = bisect_left(bars, session_open, key=lambda bar: _utc_timestamp(bar.timestamp))
+    for bar in bars[first:]:
         local_time = _utc_timestamp(bar.timestamp).astimezone(_NEW_YORK)
         if (
             local_time.date() != session_date
@@ -192,7 +198,8 @@ def _session_vwap_location_score(bars: Sequence[Candle]) -> float | None:
     if total_volume <= 0:
         return None
 
-    atr = compute_wilder_atr_14(bars, len(bars) - 1)
+    if atr is None:
+        atr = compute_wilder_atr_14(bars, len(bars) - 1)
     if atr is None or not isfinite(atr) or atr <= 0:
         return None
 
@@ -242,7 +249,10 @@ def select_layer4_candidates(
             continue
 
         t = len(bars) - 1
-        q1 = compute_q1(bars, t)
+        # Q1, relative strength and VWAP share the same pre-bar ATR.
+        # Q3 needs its own earlier baseline to exclude the three-bar window.
+        atr = compute_wilder_atr_14(bars, t)
+        q1 = (bars[t].high - bars[t].low) / atr if atr is not None and atr > 0 else None
         q3 = compute_q3(bars, t)
         # Keep a valid movement measurement, but remove the old hard admission
         # cutoffs that excluded candidates solely for not being extended enough.
@@ -272,7 +282,7 @@ def select_layer4_candidates(
                     s_act = candidate_activity
                     has_activity = True
 
-        s_location_value = _session_vwap_location_score(bars)
+        s_location_value = _session_vwap_location_score(bars, atr=atr)
         has_location = s_location_value is not None
         s_location = s_location_value if s_location_value is not None else 0.5
 
@@ -282,7 +292,7 @@ def select_layer4_candidates(
             s_rs_spy = 0.5
             has_spy = False
         else:
-            s_rs_spy_value = _relative_strength_score(bars, spy_bars)
+            s_rs_spy_value = _relative_strength_score(bars, spy_bars, atr=atr)
             if s_rs_spy_value is None:
                 continue
             s_rs_spy = s_rs_spy_value
@@ -294,7 +304,7 @@ def select_layer4_candidates(
         if sector_etf:
             sector_bars = sector_bars_dict.get(sector_etf)
             if sector_bars:
-                sector_score = _relative_strength_score(bars, sector_bars)
+                sector_score = _relative_strength_score(bars, sector_bars, atr=atr)
                 if sector_score is not None:
                     s_rs_sector = sector_score
                     has_sector = True

@@ -38,10 +38,15 @@ class SIPQuoteStream:
         logger: logging.Logger,
         *,
         data_timeout_seconds: float = 60.0,
+        max_future_skew_seconds: float = 2.0,
         stream_factory: Callable[..., Any] | None = None,
     ) -> None:
         if data_timeout_seconds <= 0 or not math.isfinite(data_timeout_seconds):
             raise ValueError("data_timeout_seconds must be finite and positive")
+        if not math.isfinite(max_future_skew_seconds) or max_future_skew_seconds < 0:
+            raise ValueError("invalid future quote skew")
+        self.max_future_skew_seconds = max_future_skew_seconds
+        self._last_update: dict[str, datetime] = {}
         self.api_key = api_key
         self.secret_key = secret_key
         self.logger = logger
@@ -70,44 +75,36 @@ class SIPQuoteStream:
     async def _handle_quote(self, quote: Any) -> None:
         symbol = str(self._read(quote, "symbol", "") or "").strip().upper()
         timestamp = self._read(quote, "timestamp")
-        if not symbol or not isinstance(timestamp, datetime):
+        if not symbol:
             return
-        if timestamp.tzinfo is None or timestamp.utcoffset() is None:
-            timestamp = timestamp.replace(tzinfo=timezone.utc)
-        try:
-            bid = float(self._read(quote, "bid_price", 0.0) or 0.0)
-            ask = float(self._read(quote, "ask_price", 0.0) or 0.0)
-            bid_size_raw = self._read(quote, "bid_size")
-            ask_size_raw = self._read(quote, "ask_size")
-            bid_size = None if bid_size_raw is None else float(bid_size_raw)
-            ask_size = None if ask_size_raw is None else float(ask_size_raw)
-        except (TypeError, ValueError):
-            return
-        if (
-            not math.isfinite(bid)
-            or not math.isfinite(ask)
-            or bid <= 0
-            or ask <= 0
-            or bid >= ask
-        ):
-            return
-        if bid_size is not None and (not math.isfinite(bid_size) or bid_size < 0):
-            bid_size = None
-        if ask_size is not None and (not math.isfinite(ask_size) or ask_size < 0):
-            ask_size = None
-        record = SIPQuote(
-            symbol=symbol,
-            timestamp=timestamp.astimezone(timezone.utc),
-            bid_price=bid,
-            ask_price=ask,
-            bid_size=bid_size,
-            ask_size=ask_size,
-        )
+        now = datetime.now(timezone.utc)
         with self._condition:
-            previous = self._quotes.get(symbol)
-            if previous is not None and record.timestamp < previous.timestamp:
+            # Keep ordering even when the latest market is not executable.
+            # Bad clocks must never advance the timestamp into the future.
+            if (not isinstance(timestamp, datetime) or timestamp.tzinfo is None
+                    or timestamp.utcoffset() is None
+                    or (timestamp - now).total_seconds() > self.max_future_skew_seconds):
+                self._quotes.pop(symbol, None)
+                self._condition.notify_all()
                 return
-            self._quotes[symbol] = record
+            timestamp = timestamp.astimezone(timezone.utc)
+            last = self._last_update.get(symbol)
+            if last is not None and timestamp < last:
+                return
+            self._last_update[symbol] = timestamp
+            self._quotes.pop(symbol, None)
+            try:
+                bid = float(self._read(quote, "bid_price"))
+                ask = float(self._read(quote, "ask_price"))
+                sizes = []
+                for key in ("bid_size", "ask_size"):
+                    raw = self._read(quote, key)
+                    size = None if raw is None else float(raw)
+                    sizes.append(size if size is not None and math.isfinite(size) and size >= 0 else None)
+                if 0 < bid < ask and math.isfinite(ask):
+                    self._quotes[symbol] = SIPQuote(symbol, timestamp, bid, ask, *sizes)
+            except (ValueError, TypeError, OverflowError):
+                pass  # The invalid update already cleared this symbol.
             self._condition.notify_all()
 
     def _run(self) -> None:
@@ -190,6 +187,8 @@ class SIPQuoteStream:
         deadline = time.monotonic() + wait_seconds
         with self._condition:
             while True:
+                if self._run_finished or self._stop_requested:
+                    return None
                 quote = self._quotes.get(normalized)
                 if quote is not None:
                     age = (
@@ -197,8 +196,6 @@ class SIPQuoteStream:
                     ).total_seconds()
                     if -max_future_skew_seconds <= age <= max_age_seconds:
                         return quote
-                if self._run_finished or self._stop_requested:
-                    return None
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     return None
