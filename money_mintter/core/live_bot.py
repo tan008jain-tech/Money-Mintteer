@@ -28,7 +28,10 @@ from alpaca.common.exceptions import APIError
 from money_mintter.config import Settings
 from money_mintter.core.logging_storage import create_logging_file_handlers
 from money_mintter.core.sip_quote_stream import SIPQuoteStream
-from money_mintter.core.order_journal import FillReportingLag, OrderLifecycleJournal, snapshot_order, MONEY_MINTTER_CLIENT_ORDER_PREFIX, EXIT_ROLES
+from money_mintter.core.order_journal import (
+    FillReportingLag, OrderLifecycleJournal, snapshot_order, MONEY_MINTTER_CLIENT_ORDER_PREFIX,
+    EXIT_ROLES, PROTECTION_RESOLUTIONS,
+)
 from money_mintter.core.eligibility import StructuralEligibilityEngine
 from money_mintter.core.suitability import DailyPool, DailySuitabilityEngine
 from money_mintter.core.killswitch import KillSwitch
@@ -97,6 +100,17 @@ def _verify_oco_protection_order(
     stop_loss_price: float,
     closed: bool = False,
 ) -> tuple[bool, str]:
+    return _check_oco_group(
+        order, symbol=symbol, side=side, quantity=quantity,
+        take_profit_price=take_profit_price, stop_loss_price=stop_loss_price,
+        closed=closed, canceled_for_cleanup=False,
+    )
+
+
+def _check_oco_group(
+    order: Any, *, symbol: str, side: Any, quantity: float, take_profit_price: float,
+    stop_loss_price: float, closed: bool, canceled_for_cleanup: bool,
+) -> tuple[bool, str]:
     """Verify Alpaca's OCO take-profit parent and its linked stop-loss child.
 
     Alpaca represents the OCO take-profit as the top-level order. Its nested
@@ -161,6 +175,10 @@ def _verify_oco_protection_order(
         return False, "OCO stop-loss child is missing a distinct broker order id"
     if _broker_order_text(stop_leg, "group_role") != "stop_loss":
         return False, "OCO child group_role is not stop_loss"
+    if _broker_order_text(stop_leg, "order_class") not in {"", "oco"}:
+        return False, "OCO child has conflicting order class"
+    if str(_broker_order_field(stop_leg, "parent_order_id") or parent_id) != parent_id:
+        return False, "OCO child has conflicting parent id"
     if str(_broker_order_field(stop_leg, "group_id") or "").strip() != parent_group_id:
         return False, "OCO parent and stop-loss child group_id values do not match"
     if _broker_order_text(stop_leg, "symbol").upper() != expected_symbol:
@@ -176,6 +194,13 @@ def _verify_oco_protection_order(
     if _broker_order_text(stop_leg, "time_in_force") != "day":
         return False, "OCO stop-loss time-in-force is not day"
     child_status = _broker_order_text(stop_leg, "status")
+    if canceled_for_cleanup:
+        # This only establishes cancellation. It never proves a position closed.
+        if (closed and parent_status == child_status == "canceled"
+                and all(_broker_order_price_matches(leg, "filled_qty", 0)
+                        for leg in (order, stop_leg))):
+            return True, ""
+        return False, "OCO legs are not both canceled and unfilled"
     if closed:
         # Only use this path to recover a completed exit on a broker-flat symbol.
         if parent_status == "filled" and sold == expected and child_status in {"canceled", "expired"}:
@@ -185,6 +210,14 @@ def _verify_oco_protection_order(
                 and sold < expected and _broker_order_price_matches(stop_leg, "filled_qty", expected - sold)):
             return True, ""
         return False, "exit group has not settled"
+    # A linked Alpaca stop normally waits in HELD until elected. Require
+    # explicit zero execution and OCO membership for that waiting state.
+    if child_status == "held":
+        if (_broker_order_text(stop_leg, "order_class") == "oco"
+                and _broker_order_price_matches(stop_leg, "filled_qty", 0)
+                and _broker_order_field(order, "filled_qty") is not None):
+            return True, ""
+        return False, "incomplete held OCO stop evidence"
     if child_status != "new" or (
         _broker_order_field(stop_leg, "filled_qty") is not None
         and not _broker_order_price_matches(stop_leg, "filled_qty", 0)
@@ -1250,6 +1283,10 @@ class LivePortfolioManager:
     def _confirm_exit_group(self, order, client_id, symbol, side, quantity, target, stop):
         """Check initial and nested acknowledgements, including an intervening fill."""
         oid = _broker_order_field(order, "id")
+        original_group = _broker_order_field(order, "group_id")
+        original_legs = _broker_order_field(order, "legs") or []
+        original_stop = (_broker_order_field(original_legs[0], "id")
+                         if isinstance(original_legs, (list, tuple)) and len(original_legs) == 1 else None)
         for attempt in range(4):
             if attempt:
                 if not oid or not callable(getattr(self.trading_client, "get_order_by_id", None)):
@@ -1277,6 +1314,21 @@ class LivePortfolioManager:
                 order, symbol=symbol, side=side, quantity=expected, closed=closed,
                 take_profit_price=target, stop_loss_price=stop,
             )
+            if ok and attempt:
+                linked_stop = _broker_order_field(order, "legs")[0]
+                if ((original_group and str(_broker_order_field(order, "group_id")) != str(original_group))
+                        or (original_stop and str(_broker_order_field(linked_stop, "id")) != str(original_stop))):
+                    return order, False, "OCO group or linked stop changed during verification"
+            if ok and not closed and any(
+                _broker_order_text(leg, "status") == "held"
+                for leg in _broker_order_field(order, "legs")
+            ):
+                # Always confirm a held stop on a fresh nested broker read.
+                if not attempt:
+                    reason = "held stop needs nested broker confirmation"
+                    continue
+                if _broker_order_field(order, "client_order_id") != client_id:
+                    return order, False, "held OCO client id mismatch"
             if ok:
                 return order, True, ""
             if attempt and status not in {"accepted", "pending_new", "partially_filled", "filled", "canceled"}:
@@ -1297,6 +1349,47 @@ class LivePortfolioManager:
                 raise ValueError("Unverifiable broker position")
             result[symbol] = qty
         return result
+
+    def _settle_emergency_exit(self, intent, entry, parent, stop) -> None:
+        """Settle a canceled, never-executed OCO only with independent proof of cleanup."""
+        journal = self.order_journal
+        symbol, cid = intent["symbol"], intent["client_order_id"]
+        entry_id = intent["entry_order_id"]
+        qty = Decimal(str(intent["requested_qty"]))
+        records = journal.owned_order_records()
+        for leg in (parent, stop):
+            record = records.get(leg["order_id"], {})
+            if (record.get("status") != "canceled" or record.get("symbol") != symbol
+                    or record.get("group_id") != parent["group_id"]
+                    or record.get("order_role") != leg["group_role"]
+                    or record.get("client_order_id") != cid
+                    or not _broker_order_price_matches(record, "filled_qty", 0)):
+                return
+        close_id = journal.emergency_exit_for(entry_id, symbol, qty)
+        if not close_id:
+            return
+        # Recheck both executions independently of the journal. Never resubmit
+        # an exit or reconstruct a fill from account flatness.
+        for oid, side in ((entry_id, entry["side"]), (close_id, parent["side"])):
+            current = self.trading_client.get_order_by_id(oid)
+            if (str(_broker_order_field(current, "id")) != oid
+                    or _broker_order_text(current, "symbol").upper() != symbol
+                    or _broker_order_text(current, "side") != side
+                    or _broker_order_text(current, "status") != records[oid]["status"]
+                    or records[oid]["status"] not in {"filled", "canceled", "expired"}
+                    or not _broker_order_price_matches(current, "filled_qty", qty)
+                    or _broker_order_field(current, "client_order_id") != records[oid]["client_order_id"]):
+                return
+        if self._broker_inventory() != {} or self.trading_client.get_orders(
+            GetOrdersRequest(status=QueryOrderStatus.OPEN)
+        ) != []:
+            return
+        journal.append(
+            "protective_order_closed_by_emergency", client_order_id=cid, symbol=symbol,
+            entry_order_id=entry_id, close_order_id=close_id, filled_qty=str(qty),
+            take_profit_order_id=parent["order_id"], stop_loss_order_id=stop["order_id"],
+        )
+        self.logger.info("[Order Journal] %s emergency exit verified, canceled OCO reconciled.", symbol)
 
     def reconcile_order_journal(self) -> bool:
         """Reconcile tracked Alpaca orders and fills; return False when journal state is unsafe."""
@@ -1332,7 +1425,7 @@ class LivePortfolioManager:
                 children = event.get("child_orders") or []
                 if parent.get("order_id") and len(children) >= 2 and client_id:
                     resolved_client_ids.add(str(client_id))
-            elif event_type in {"protective_order_submitted", "protective_order_rejected"} and client_id:
+            elif event_type in PROTECTION_RESOLUTIONS and client_id:
                 resolved_protection_ids.add(str(client_id))
 
         # Recover requests whose submit response was ambiguous, using the stable
@@ -1472,6 +1565,7 @@ class LivePortfolioManager:
             self.logger.critical(f"[Order Journal] Journal read failed during reconciliation: {exc}")
             return False
 
+        cleanup_candidates = {}
         latest_entry_by_order_id = {}
         for item in events:
             if item.get("event_type") in {
@@ -1515,9 +1609,13 @@ class LivePortfolioManager:
                 close_side = {"buy": "sell", "sell": "buy"}.get(entry_side)
                 broker_positions = self._broker_inventory()
                 remaining = None if broker_positions is None else abs(broker_positions.get(event.get("symbol"), 0))
-                verified, reason = _verify_oco_protection_order(
+                cleanup = remaining == 0 and _broker_order_text(nested_protection, "status") == "canceled" and (
+                    len(protection_legs) == 1 and _broker_order_text(protection_legs[0], "status") == "canceled"
+                )
+                verified, reason = _check_oco_group(
                     nested_protection, symbol=event.get("symbol"), side=close_side,
                     quantity=remaining or entry_snapshot.get("filled_qty"), closed=remaining == 0,
+                    canceled_for_cleanup=cleanup,
                     take_profit_price=event.get("take_profit_price"),
                     stop_loss_price=event.get("stop_loss_price"),
                 )
@@ -1533,6 +1631,11 @@ class LivePortfolioManager:
                     snapshot_order(leg, parent_order_id=protection_id)
                     for leg in protection_legs
                 ]
+                if cleanup:
+                    cleanup_candidates[protection_client_id] = (
+                        event, entry_snapshot, snapshot_order(nested_protection), child_snapshots[0],
+                    )
+                    continue
                 journal.append(
                     "protective_order_submitted",
                     client_order_id=protection_client_id,
@@ -1757,6 +1860,15 @@ class LivePortfolioManager:
                     "new entries are disabled until journal reconciliation succeeds."
                 )
 
+        # Only after polling all four orders and importing any delayed fills.
+        for candidate in cleanup_candidates.values():
+            try:
+                self._settle_emergency_exit(*candidate)
+            except Exception as exc:
+                self.order_journal_healthy = False
+                self.last_order_journal_reconciliation_error = exc
+                self.logger.warning("Could not verify emergency exit: %s", exc)
+
         # A crash can happen between a fill and the first OCO journal write.
         # A resolved entry intent alone never proves the remaining shares are safe.
         try:
@@ -1849,8 +1961,11 @@ class LivePortfolioManager:
                         stop_loss_price=intent.get("stop_loss_price"),
                     )
                     quantity = current
+            saved_legs = event.get("child_orders") or []
             if (not ok or str(_broker_order_field(order, "id")) != str(parent["order_id"])
                     or str(_broker_order_field(order, "group_id")) != str(parent.get("group_id"))
+                    or (len(saved_legs) == 1 and str(_broker_order_field(
+                        _broker_order_field(order, "legs")[0], "id")) != str(saved_legs[0].get("order_id")))
                     or str(intent.get("entry_order_id")) != str(entry["order_id"])):
                 raise ValueError(f"{symbol}: invalid active OCO {reason}")
             if not quantity:

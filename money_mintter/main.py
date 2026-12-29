@@ -15,6 +15,7 @@ from dotenv import load_dotenv
 from money_mintter.config import Settings
 from money_mintter.core import live_bot
 from money_mintter.core.http_timeout import apply_default_timeout
+from money_mintter.core.order_journal import OrderLifecycleJournal, TERMINAL_ORDER_STATUSES
 from money_mintter.core.session_lock import SessionLock
 from money_mintter.core.sip_quote_stream import SIPQuoteStream
 from money_mintter.strategy.ict.acquisition import fetch_ict_market_data
@@ -30,8 +31,27 @@ def validate_paper(s: Settings) -> None:
         raise ValueError("Both feeds must be SIP with cross-feed fallback disabled.")
 
 
-def check_connection(s: Settings, *, scan: bool = False) -> int:
-    """No order submission, cancellation, position closure or journal changes."""
+def reconcile_for_restart(broker) -> None:
+    """Read broker state under the session lock. Only the local journal may change."""
+    journal = OrderLifecycleJournal(os.path.join(os.getenv("MM_LOG_DIR", "logs"), "order_lifecycle.jsonl"))
+    if not journal.read_events():
+        raise ValueError("Missing or empty journal. Check MM_LOG_DIR before restarting.")
+    manager = live_bot.LivePortfolioManager(broker, logging.getLogger("paper.reconcile"), order_journal=journal)
+    if not manager.reconcile_order_journal():
+        raise ValueError("Journal unresolved. Keep the original journal and do not restart.")
+    journal.closed_trade_outcomes(require_reconciled=True)
+    records = journal.owned_order_records()
+    if (not manager.filled_sweeps or journal.owned_position_quantities()
+            or any(r.get("status") not in TERMINAL_ORDER_STATUSES for r in records.values())
+            or broker.get_all_positions() != []
+            or broker.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN)) != []):
+        raise ValueError("Cannot confirm flat account, terminal orders and saved trade history.")
+    symbol, sweep = max(manager.filled_sweeps, key=lambda pair: pair[1])
+    print(f"Restart check passed. Account flat. Latest saved sweep: {symbol} {sweep}. No orders sent.")
+
+
+def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False) -> int:
+    """Broker reads only. Journal writes require explicit reconciliation."""
     key, secret = s.alpaca_api_key, s.alpaca_secret_key
     broker = live_bot._create_trading_client(s, key, secret)
     data = StockHistoricalDataClient(key, secret)
@@ -84,6 +104,8 @@ def check_connection(s: Settings, *, scan: bool = False) -> int:
     finally:
         stream.stop()
     print("Paper account and SIP checks passed. No orders sent. Order handling is still unverified.")
+    if reconcile:
+        reconcile_for_restart(broker)
     if scan:
         print("Running one read-only production scan. First discovery can take several minutes.")
         logger = logging.getLogger("paper.scan")
@@ -114,6 +136,8 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Check paper connectivity without trading (default)")
     mode.add_argument("--scan", action="store_true", help="Also run one real scan without sending orders")
+    mode.add_argument("--reconcile", action="store_true",
+                      help="Check paper and SIP, reconcile the existing local journal without trading")
     mode.add_argument("--session", action="store_true", help="Run one Alpaca paper session with order execution")
     args = parser.parse_args()
     load_dotenv()
@@ -130,7 +154,7 @@ def main() -> int:
         print("Cannot lock the log directory. Check permissions and existing sessions.")
         return 4
     try:
-        return check_connection(settings, scan=args.scan)
+        return check_connection(settings, scan=args.scan, reconcile=args.reconcile)
     except ValueError as exc:
         print(f"Check incomplete: {exc}")
         return 1

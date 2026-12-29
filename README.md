@@ -269,6 +269,18 @@ The session checks broker exposure before discovery. A qualifying order uses a m
 
 **Start timing matters.** The session uses Alpaca's market clock. If the market is closed and the next open is more than `MAX_WAIT_FOR_OPEN_MINUTES` away (45 minutes by default), the run is skipped. Start during regular US-equity hours or no more than 45 minutes before the next open. The scheduler uses US market time and the broker clock; do not hard-code a UTC or India-local opening time because daylight-saving changes shift the local conversion.
 
+#### Restart after an emergency exit
+
+Keep the original log directory and journal. Stop any other instance and confirm the dedicated paper account has no open orders or positions. During market hours run the following command from the same checkout.
+
+~~~powershell
+python -m money_mintter.main --reconcile
+~~~
+
+This takes the session lock, performs the paper and SIP checks, and can append verified events to the local journal. It cannot submit, cancel or close orders. It requires an existing journal with a filled sweep. Confirm that the printed latest sweep matches the expected session. If the check fails, preserve the journal and investigate before restarting. After a pass, start one `--session`. Previously filled sweeps remain excluded. A different setup in the same symbol can still qualify.
+
+An Alpaca stop may be `held` while waiting for its trigger. The bot checks the linked stop and take-profit together using a nested broker lookup. Two canceled, unfilled legs never prove an exit. To settle an ambiguous protection request after emergency cleanup, the bot requires matching broker order identities, owned entry and exit fills, a flat account and no open orders.
+
 ### 5.3 What happens during a session
 
 - The bot checks each minute, normally 20 seconds after the boundary. Setup confirmation still requires completed 5m bars. A new 1m close during a scan requires revalidation before submission.

@@ -28,6 +28,10 @@ TRADE_ACTIVITY_SIDE_SIGNS = {
     "cross_short": Decimal("-1"),
 }
 MONEY_MINTTER_CLIENT_ORDER_PREFIX = "mm-ict-"
+PROTECTION_RESOLUTIONS = {
+    "protective_order_submitted", "protective_order_rejected",
+    "protective_order_closed_by_emergency",
+}
 
 
 def _value(item: Any, name: str, default: Any = None) -> Any:
@@ -721,10 +725,7 @@ class OrderLifecycleJournal:
             event_type = event.get("event_type")
             if event_type == "protective_order_intent":
                 intents.add(client_order_id)
-            elif event_type in {
-                "protective_order_submitted",
-                "protective_order_rejected",
-            }:
+            elif event_type in PROTECTION_RESOLUTIONS:
                 resolved.add(client_order_id)
         return bool(intents - resolved)
 
@@ -799,6 +800,37 @@ class OrderLifecycleJournal:
             for symbol, quantity in inventory.items()
             if abs(quantity) > tolerance
         }
+
+    def emergency_exit_for(self, entry_id: str, symbol: str, qty: Decimal) -> str | None:
+        """Match one fully closed entry to a single owned emergency exit by FIFO fills."""
+        if symbol in self.owned_position_quantities():
+            return None
+        trades = [t for t in self.closed_trade_outcomes() if t["entry_order_id"] == entry_id]
+        if len(trades) != 1:
+            return None
+        trade = trades[0]
+        if (trade["symbol"] != symbol or Decimal(str(trade["quantity"])) != qty
+                or len(trade["exit_order_ids"]) != 1):
+            return None
+        close_id, = trade["exit_order_ids"]
+        records = self.owned_order_records()
+        entry, close = records[entry_id], records[close_id]
+        if (entry.get("order_role") != "entry" or close.get("order_role") != "emergency_cleanup"
+                or any(r.get("symbol") != symbol or _decimal(r.get("filled_qty")) != qty
+                       for r in (entry, close))
+                or close.get("status") != "filled"):
+            return None
+        events = self.read_events()
+        if not any(e.get("event_type") == "flatten_close_order_submitted"
+                   and e.get("owner") == "money_mintter" and e.get("symbol") == symbol
+                   and e.get("order_role") == "emergency_cleanup" and e.get("order_id") == close_id
+                   for e in events):
+            return None
+        if any(not e.get("transaction_time") or e.get("symbol") != symbol
+               for e in events if e.get("event_type") == "fill"
+               and e.get("order_id") in (entry_id, close_id)):
+            return None
+        return close_id
 
     def closed_trade_outcomes(
         self,
@@ -921,6 +953,7 @@ class OrderLifecycleJournal:
                     order_id,
                     {
                         "entry_order_id": order_id,
+                        "exit_order_ids": set(),
                         "symbol": symbol,
                         "side": "long" if side_sign > 0 else "short",
                         "opened_quantity": Decimal("0"),
@@ -962,6 +995,7 @@ class OrderLifecycleJournal:
                 lot = lots[matching_index]
                 matched = min(remaining, abs(lot["signed_quantity"]))
                 trade = lot["trade"]
+                trade["exit_order_ids"].add(order_id)
                 if lot["signed_quantity"] > 0:
                     trade_pnl = (price - lot["entry_price"]) * matched
                 else:
@@ -1004,6 +1038,7 @@ class OrderLifecycleJournal:
                     outcomes.append(
                         {
                             "entry_order_id": trade["entry_order_id"],
+                            "exit_order_ids": sorted(trade["exit_order_ids"]),
                             "symbol": trade["symbol"],
                             "side": trade["side"],
                             "quantity": float(trade["opened_quantity"]),
