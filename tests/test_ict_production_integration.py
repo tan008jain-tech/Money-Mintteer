@@ -1880,3 +1880,49 @@ def test_stricter_configured_economics_block_entry(limits):
     pm = LivePortfolioManager(broker, logging.getLogger(), FakeQuoteClient(quote_overrides={"AAA": (99.98, 100)}))
     assert pm.submit_ict_instructions([_execution_instruction("AAA")], set(), 2600, Settings(**limits)) == 0
     assert not broker.requests
+
+
+@pytest.mark.parametrize("d", [1, -1])
+@pytest.mark.parametrize("qty,expected_distance", [("1", 4), ("3", 1.5)])
+def test_paper_nearer_target_uses_actual_fill_economics(d, qty, expected_distance):
+    now = datetime(2026, 12, 30, 17, 5, 10, tzinfo=timezone.utc)
+    broker = FakeExecutionTradingClient(filled_avg_price="100", filled_qty=qty)
+    client = FakeQuoteClient(quote_overrides={"ABC": (99.98, 100) if d > 0 else (100, 100.02)})
+    manager = LivePortfolioManager(broker, logging.getLogger(), stock_client=client)
+    ctx = dict(open=100-d, vwap=100-d, close=100, stock=0, rs=.5, sector_rs=.5,
+               atr5=.6, spy=0, qqq=0, sector=0, recent_high=101.5, recent_low=98.5)
+    inst = ICTExecutionInstruction(
+        symbol="ABC", side=Side.BUY if d > 0 else Side.SELL, entry_price=100,
+        stop_price=100-d, target_price=100+4*d, risk_pts=1, reward_risk=4,
+        timestamp=now, timestamp_ns=int(now.timestamp()*1e9), zone_type="disp_fvg",
+        score=4, zone_top=101, zone_bot=99, reason="test", context=tuple(ctx.items()))
+    settings = Settings(trading_mode="paper", commission_per_order_usd=.35,
+                        min_gross_to_cost_multiple=3, paper_slippage_bps=5)
+    assert manager.submit_ict_instructions([inst], set(), 2500, settings, execution_time_utc=now) == 1
+    assert broker.entry_count == broker.oco_count == 1 and broker.emergency_count == 0
+    oco = broker.requests[-1]
+    assert oco.take_profit.limit_price == 100+d*expected_distance
+    assert oco.stop_loss.stop_price == 100-d and oco.qty == float(qty)
+
+
+def test_paper_broker_clock_prevents_submission_on_expired_bar():
+    import asyncio
+    import time
+    from money_mintter.core.sip_quote_stream import SIPQuoteStream
+
+    now = datetime.now(timezone.utc)
+    broker = FakeExecutionTradingClient()
+    stamp = now+timedelta(seconds=3)
+    stream = SIPQuoteStream("x", "y", logging.getLogger())
+    stream._subscribed.add("ABC")
+    stream.observe_clock(stamp, time.monotonic())
+    asyncio.run(stream._handle_quote(dict(symbol="ABC", timestamp=stamp, bid_price=99.98, ask_price=100)))
+    manager = LivePortfolioManager(broker, logging.getLogger(), quote_stream=stream)
+    checked = now-timedelta(seconds=58)
+    inst = ICTExecutionInstruction(
+        symbol="ABC", side=Side.BUY, entry_price=100, stop_price=99, target_price=104,
+        risk_pts=1, reward_risk=4, timestamp=checked, timestamp_ns=int(checked.timestamp()*1e9),
+        checked_through=checked, zone_type="disp_fvg", score=4, zone_top=101, zone_bot=99, reason="test")
+    assert manager.submit_ict_instructions([inst], set(), 2500, Settings(trading_mode="paper"),
+                                           execution_time_utc=now) == 0
+    assert not broker.requests

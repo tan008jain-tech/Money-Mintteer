@@ -103,7 +103,7 @@ The production execution path validates the broker/account state and the executa
 - Invalid, missing, stale, crossed or out-of-tolerance quotes fail closed.
 - The executable entry, stop and target must have valid directional price geometry and at least 1.10 reward/risk before sizing.
 - Commission/cost estimates are included in the pre-trade checks.
-- The production ICT path enforces `MIN_ICT_SIGNAL_SCORE` (default 4 on V106's 1–8 confluence scale) before requesting an execution quote. Score 4 is the first higher-confluence tier in the existing V106 research model; this is a provisional floor and still requires equity-specific walk-forward calibration.
+- ICT admission uses `MIN_ICT_SIGNAL_SCORE` (default 4). Live mode checks the raw V106 score. Paper mode checks the adjusted score described below. Both are provisional.
 - The kill switch monitors daily loss and repeated errors.
 - Order lifecycle events, broker fills and available fee activities are reconciled through the order journal.
 
@@ -283,7 +283,7 @@ An Alpaca stop may be `held` while waiting for its trigger. The bot checks the l
 
 ### 5.3 What happens during a session
 
-- The bot checks each minute, normally 20 seconds after the boundary. Setup confirmation still requires completed 5m bars. A new 1m close during a scan requires revalidation before submission.
+- Paper sessions normally start the next scan five seconds after the minute boundary. Live mode retains the 20-second delay. Setup confirmation still requires completed 5m bars. A new 1m close during a scan requires revalidation before submission.
 - New entries stop at `NO_NEW_ENTRIES_MINUTES_BEFORE_CLOSE` (30 minutes before close by default). Account and exit monitoring continue until liquidation.
 - The session attempts to flatten positions `FLATTEN_MINUTES_BEFORE_CLOSE` (5 minutes before close by default).
 - Completion requires a fresh broker snapshot with zero open orders and positions. If cleanup is incomplete, check the dedicated account immediately.
@@ -465,33 +465,55 @@ Money Mintter is experimental software for research and paper-trading evaluation
 
 ### Paper decision review
 
-The ICT scanner reranks the eligible intraday pool on each completed minute.
-Recent participation and directional persistence each contribute 10% to the
-shortlist score. The original score contributes 80%. The shortlist includes
-at most one spot Bitcoin ETF. If a symbol fails evaluation, reserves can fill
-the evaluation budget up to eight attempts. A completed evaluation with no
-signal uses its slot. Missing sector comparisons remain neutral. The proxy
-map is curated and includes industry and thematic ETFs.
+The default paper session ranks the pool each minute and evaluates five names.
+A failed evaluation can use a reserve, up to eight attempts in total. At most
+one spot Bitcoin ETF can join the shortlist. An empty result still uses an
+evaluation slot. The scanner caches up to 50 ICT histories and refreshes
+overlapping intraday bars on each evaluation. The hourly reset still applies.
 
-MIN_ICT_SIGNAL_SCORE controls ICT admission. MIN_CANDIDATE_SCORE belongs to
-the legacy bracket engine. Trade priority incorporates signed market, sector,
-relative strength and session direction plus existing exposure. A reversal
-against both the open and VWAP needs aligned momentum and either a structural shift or
-a close beyond the preceding five bars. A quote that more than halves the
-original reward/risk by chasing a move requires momentum or a fresh breakout.
-The quote check measures spread and remaining stop room against original risk.
-For extended reversals, a nearer intervening session VWAP can replace a remote
-objective. The remaining range estimate uses 5-minute ATR times the square
-root of the remaining five-minute intervals to flatten. This is a heuristic.
-The new target goes through the standard cost and reward checks and is verified
-again after the fill. Position and account limits are unchanged.
+Paper ranking assigns 12 percentage points of the former VWAP proximity weight
+to a directional break or approach to a recent gap retest. Directional
+persistence and participation each have a 10% weight. When five matching prior
+sessions are available, participation also compares the last five minutes of
+volume with the same New York time on those days. With five slots, the top
+three keep their ranks. Recent selections still in the top eight get priority
+for the remaining two. Only the full native-bar ICT evaluation can authorize
+a setup. The focus indicator alone cannot create an order.
 
-Search the daily log for [ICT setup], [ICT filters], [ICT quote decision],
-[ICT economics], [SIP timing] and [Profit review]. The lifecycle entry intent
-also records context, confirmations and execution metrics. Profit review uses
-only complete SIP minutes between the full entry and first exit. Missing bars
-are reported. The proposed trail follows three completed bars after a close
-at 1R and two at 2R, only locking favorable levels. A later close through that
-level records a shadow decision. The broker still manages the actual linked
-stop and target. Shadow decisions are observations, never broker fills or P&L.
+The session requests SIP streaming quotes for up to eight candidates before
+deep evaluation. After a stream miss it waits up to one second in total for
+a fresh update, then requests the latest quote over SIP REST. The same age,
+skew, spread and price checks apply. An older snapshot cannot override a
+newer invalid update. A recent broker clock observation bounds quote age and
+entry expiry when available. The standalone checks still require a working
+WebSocket. Look for `[SIP miss]`, `[SIP recovery]` and `[SIP clock]`.
+
+The raw score is preserved. A nested sweep loses one point without supporting
+structure, momentum or a breakout. A five-bar break with aligned stock momentum
+and relative strength earns one point. Aligned sector strength and price on the
+same side of the open and VWAP earn a second point on that break. The adjusted
+score stays between 1 and 8. A sweep at least an hour old at signal time needs
+a fresh momentum break. An adverse close inside a displacement gap waits for
+a reaction while the setup remains valid. Normal expiry, borrow, risk and
+position limits still apply. Search for `[ICT setup]`, `[ICT focus]`,
+`[ICT admission]`, `[ICT quote decision]` and `[ICT economics]`.
+
+Extended reversals can use an intervening VWAP before sizing. In paper mode,
+a distant objective without a fresh momentum break can also use a nearer
+recent high or low, VWAP or session open. The range estimate uses five-minute
+ATR times the square root of remaining five-minute intervals, capped at one
+hour for these optional alternatives. This scale is experimental. The entry
+intent records the original plan and alternatives. After a valid fill the bot
+selects the nearest alternative that clears reward and cost requirements for
+the filled quantity. Otherwise it keeps the approved target. The protective
+order intent records the final target and unchanged stop.
+
+`[Profit review]` measures complete SIP minutes between entry and the first
+exit. With journaled costs, a 0.5R close can arm a three-bar trail only when
+its level covers modeled costs per filled share. Older journals without cost
+data retain the 1R rule. A 2R close uses two candles. Missing minutes interrupt
+the review. A later close through the level records an observation. It may
+still show a loss after costs. This review sends no orders and never changes
+the broker's linked exits. Only broker fills count toward realized results.
+
 No new environment variables are required.

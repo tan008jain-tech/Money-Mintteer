@@ -55,11 +55,26 @@ def exposure_windows(events, now):
         yield key, order, stops[key], minute(filled)+MINUTE, minute(first_exit.get(key, now)), key in first_exit
 
 
-def review(bars, entry, stop, direction, start, end):
-    """On a 1R close, trail the last three complete candles, ratchet only.
+def cost_floor(intent, order):
+    """Estimated round trip per filled share. Never spread fixed fees over unfilled shares."""
+    try:
+        qty = float(order["filled_qty"])
+        fixed = float(intent["estimated_commission_per_order_usd"])
+        variable = float(intent["estimated_commission_per_share_usd"])
+        spread = float(intent["estimated_exit_spread_per_share_usd"])
+        slip = float(intent["estimated_exit_slippage_per_share_usd"])
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    if qty <= 0 or not all(isfinite(x) and x >= 0 for x in (qty, fixed, variable, spread, slip)):
+        return None
+    return 2*max(fixed/qty, variable) + spread + slip
 
-    Test a breach on a *later* close. Tighten to the last two candles once
-    2R has closed. Require a profitable structural floor before arming.
+
+def review(bars, entry, stop, direction, start, end, *, cost=None):
+    """Trail three completed candles, ratchet only, test on a later close.
+
+    With known costs, allow a 0.5R close to arm only above estimated costs.
+    Otherwise preserve the original 1R rule. Use two candles at 2R.
     """
     risk = direction * (entry-stop)
     if risk <= 0 or not isfinite(risk):
@@ -90,12 +105,14 @@ def review(bars, entry, stop, direction, start, end):
                            close_r=round(close_r, 3), level=trail)
             continue
         window = (window + [direction*lo])[-3:]
-        if close_r >= 1 and len(window) == 3:
+        if close_r >= (1 if cost is None else .5) and len(window) == 3:
             level = min(window[-2:] if close_r >= 2 else window)
-            if level > direction*entry and (trail is None or level > direction*trail):
+            if level > direction*entry + (cost or 0) and (trail is None or level > direction*trail):
                 trail = direction*level
     missing += max(0, (end-cursor)//MINUTE)
-    return dict(mfe_r=round(peak, 4), mae_r=round(adverse, 4),
+    if cost is not None and trigger:
+        trigger["net_at_close_per_share"] = round(direction*(trigger["close"]-entry)-cost, 4)
+    return dict(cost_per_share=cost, mfe_r=round(peak, 4), mae_r=round(adverse, 4),
                 close_r=round(close_r, 4), missing_minutes=missing,
                 minutes=max(0, (end-start)//MINUTE)-missing,
                 proposed_stop=trail, shadow_exit=trigger)
@@ -107,7 +124,10 @@ class ProfitReview:
         self.history = {}
 
     def update(self, journal, client, now, logger):
-        windows = [w for w in exposure_windows(journal.read_events(), now)
+        events = list(journal.read_events())
+        intents = {e["client_order_id"]: e for e in events
+                   if e["event_type"] == "entry_intent" and e.get("client_order_id")}
+        windows = [w for w in exposure_windows(events, now)
                    if w[0] not in self.finished and w[3] < w[4]]
         if not windows:
             return
@@ -126,7 +146,8 @@ class ProfitReview:
             cache = self.history[sym]
             cache.update({b.timestamp: b for b in data.get(sym, ()) if b.timestamp < minute(now)})
             result = review([cache[k] for k in sorted(cache)], float(order["filled_avg_price"]),
-                            stop, 1 if order["side"] == "buy" else -1, start, end)
+                            stop, 1 if order["side"] == "buy" else -1, start, end,
+                            cost=cost_floor(intents.get(order.get("client_order_id")), order))
             logger.info("[Profit review] symbol=%s filled_at=%s through=%s closed=%s %s",
                         sym, order["filled_at"], end.isoformat(), closed, result)
             if closed:

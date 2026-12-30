@@ -10,6 +10,7 @@ from typing import Any, Callable, Iterable
 
 from alpaca.data.enums import DataFeed
 from alpaca.data.live import StockDataStream
+from alpaca.data.requests import StockLatestQuoteRequest
 
 
 @dataclass(frozen=True, slots=True)
@@ -21,15 +22,14 @@ class SIPQuote:
     bid_size: float | None = None
     ask_size: float | None = None
     received: float | None = None
+    source: str = "WebSocket"
 
 
 class SIPQuoteStream:
     """Thread-owned Alpaca SIP WebSocket quote stream with a freshness-checked cache.
 
-    The stream is started lazily when the first eligible execution symbols are
-    known. A single connection is reused, and additional symbols are subscribed
-    dynamically. There is deliberately no REST/IEX fallback: if SIP streaming
-    is unavailable or stale, the caller receives no executable quote.
+    A session can request a single same-feed snapshot on a stream miss.
+    The standalone connection check still verifies the WebSocket alone.
     """
 
     def __init__(
@@ -40,6 +40,7 @@ class SIPQuoteStream:
         *,
         data_timeout_seconds: float = 60.0,
         max_future_skew_seconds: float = 2.0,
+        snapshot_client: Any | None = None,
         stream_factory: Callable[..., Any] | None = None,
     ) -> None:
         if data_timeout_seconds <= 0 or not math.isfinite(data_timeout_seconds):
@@ -47,6 +48,9 @@ class SIPQuoteStream:
         if not math.isfinite(max_future_skew_seconds) or max_future_skew_seconds < 0:
             raise ValueError("invalid future quote skew")
         self.max_future_skew_seconds = max_future_skew_seconds
+        self.snapshot_client = snapshot_client
+        self._clock = None
+        self._status: dict[str, str] = {}
         self._last_update: dict[str, datetime] = {}
         self.api_key = api_key
         self.secret_key = secret_key
@@ -73,18 +77,50 @@ class SIPQuoteStream:
     def _normalise_symbols(symbols: Iterable[str]) -> tuple[str, ...]:
         return tuple(sorted({str(symbol).strip().upper() for symbol in symbols if str(symbol).strip()}))
 
+    def observe_clock(self, stamp: datetime, started: float, received: float | None = None) -> None:
+        """Bracket broker time between request and response. Never change OS time."""
+        end = time.monotonic() if received is None else received
+        if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
+            return
+        offset = (stamp - datetime.now(timezone.utc)).total_seconds() + (time.monotonic() - end)
+        rtt = end - started
+        if not 0 <= rtt <= 2 or abs(offset) > 10:
+            self.logger.warning("[SIP clock] sample ignored offset=%.3fs rtt=%.3fs", offset, rtt)
+            return
+        if self._clock is None or abs(offset) > 1:
+            self.logger.info("[SIP clock] broker_minus_local=%.3fs rtt=%.3fs", offset, rtt)
+        self._clock = (stamp, end, rtt)
+
+    def broker_age_bounds(self, timestamp: datetime) -> tuple[float, float] | None:
+        anchor = self._clock
+        if anchor is not None:
+            stamp, received, rtt = anchor
+            elapsed = time.monotonic() - received
+            if 0 <= elapsed < 90:
+                youngest = (stamp - timestamp).total_seconds() + elapsed
+                return youngest, youngest + rtt
+        return None
+
+    def age_bounds(self, timestamp: datetime) -> tuple[float, float]:
+        bounds = self.broker_age_bounds(timestamp)
+        if bounds is not None:
+            return bounds
+        age = (datetime.now(timezone.utc) - timestamp).total_seconds()
+        return age, age
+
     async def _handle_quote(self, quote: Any) -> None:
         symbol = str(self._read(quote, "symbol", "") or "").strip().upper()
         timestamp = self._read(quote, "timestamp")
         if not symbol:
             return
-        now = datetime.now(timezone.utc)
         with self._condition:
+            first = symbol not in self._status
             # Keep ordering even when the latest market is not executable.
             # Bad clocks must never advance the timestamp into the future.
             if (not isinstance(timestamp, datetime) or timestamp.tzinfo is None
                     or timestamp.utcoffset() is None
-                    or (timestamp - now).total_seconds() > self.max_future_skew_seconds):
+                    or self.age_bounds(timestamp)[0] < -self.max_future_skew_seconds):
+                self._status[symbol] = "invalid_or_future_timestamp"
                 self._quotes.pop(symbol, None)
                 self._condition.notify_all()
                 return
@@ -93,6 +129,9 @@ class SIPQuoteStream:
             if last is not None and timestamp < last:
                 return
             self._last_update[symbol] = timestamp
+            self._status[symbol] = "locked_crossed_or_invalid"
+            if first:
+                self.logger.info("[SIP stream] first update %s", symbol)
             self._quotes.pop(symbol, None)
             try:
                 bid = float(self._read(quote, "bid_price"))
@@ -103,6 +142,7 @@ class SIPQuoteStream:
                     size = None if raw is None else float(raw)
                     sizes.append(size if size is not None and math.isfinite(size) and size >= 0 else None)
                 if 0 < bid < ask and math.isfinite(ask):
+                    self._status[symbol] = "received"
                     self._quotes[symbol] = SIPQuote(symbol, timestamp, bid, ask, *sizes, received=time.monotonic())
             except (ValueError, TypeError, OverflowError):
                 pass  # The invalid update already cleared this symbol.
@@ -169,7 +209,7 @@ class SIPQuoteStream:
                         target=self._run, name="money-mintter-sip-quotes", daemon=True,
                     )
                     self._thread.start()
-            self.logger.info("[SIP Quote Stream] Subscribed %s", ",".join(new_symbols))
+            self.logger.info("[SIP Quote Stream] Requested %s", ",".join(new_symbols))
 
     def get_latest_quote(
         self,
@@ -184,25 +224,79 @@ class SIPQuoteStream:
         normalized = str(symbol).strip().upper()
         if not normalized:
             return None
-        self.subscribe((normalized,))
-        deadline = time.monotonic() + wait_seconds
+        try:
+            self.subscribe((normalized,))
+        except RuntimeError:
+            if self.snapshot_client is None or not self._run_finished:
+                raise
+        # With a prewarmed stream, don't spend the whole signal budget waiting.
+        timeout = min(wait_seconds, 1.0) if self.snapshot_client is not None else wait_seconds
+        deadline = time.monotonic() + timeout
         with self._condition:
-            while True:
-                if self._run_finished or self._stop_requested:
-                    return None
+            while not self._run_finished and not self._stop_requested:
                 quote = self._quotes.get(normalized)
                 if quote is not None:
-                    age = (
-                        datetime.now(timezone.utc) - quote.timestamp
-                    ).total_seconds()
-                    # A slow wall clock must not extend the lifetime of a cached quote.
+                    young, old = self.age_bounds(quote.timestamp)
                     residence = time.monotonic()-quote.received if quote.received is not None else 0
-                    if -max_future_skew_seconds <= age <= max_age_seconds and residence <= max_age_seconds:
+                    if young >= -max_future_skew_seconds and max(old, residence) <= max_age_seconds:
                         return quote
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    return None
+                    break
                 self._condition.wait(timeout=remaining)
+            if self._stop_requested:
+                return None
+            reason = self._status.get(normalized, "no_update")
+            if self._run_finished:
+                reason = "stream_stopped"
+            elif reason == "received":
+                reason = "stale_or_skewed"
+            self.logger.info("[SIP miss] %s reason=%s", normalized, reason)
+        if self.snapshot_client is None:
+            return None
+        # Do network I/O outside the cache lock. Recheck the watermark afterwards
+        # so REST cannot resurrect a quote invalidated while the request ran.
+        request = StockLatestQuoteRequest(symbol_or_symbols=[normalized], feed=DataFeed.SIP)
+        result = self.snapshot_client.get_stock_latest_quote(request)
+        item = result.get(normalized) if isinstance(result, dict) else None
+        stamp = self._read(item, "timestamp")
+        if (self._read(item, "symbol") != normalized or not isinstance(stamp, datetime)
+                or stamp.utcoffset() is None):
+            self.logger.warning("[SIP snapshot] %s missing or mismatched", normalized)
+            return None
+        try:
+            bid = float(self._read(item, "bid_price"))
+            ask = float(self._read(item, "ask_price"))
+        except (TypeError, ValueError, OverflowError):
+            bid = ask = 0.0
+        with self._condition:
+            young, old = self.age_bounds(stamp)
+            last = self._last_update.get(normalized)
+            current = self._quotes.get(normalized)
+            # A newer locked snapshot invalidates a slower WebSocket quote too.
+            valid = 0 < bid < ask and math.isfinite(ask)
+            if (not valid and young >= -max_future_skew_seconds
+                    and (last is None or stamp >= last)):
+                self._last_update[normalized] = stamp
+                self._quotes.pop(normalized, None)
+                self._status[normalized] = "locked_crossed_or_invalid"
+                self.logger.warning("[SIP snapshot] %s invalid market", normalized)
+                return None
+            if current and current.timestamp >= stamp and not (self._stop_requested or self._run_finished):
+                low, high = self.age_bounds(current.timestamp)
+                if (low >= -max_future_skew_seconds and high <= max_age_seconds
+                        and time.monotonic()-current.received <= max_age_seconds):
+                    return current
+            if (self._stop_requested or not valid
+                    or young < -max_future_skew_seconds or old > max_age_seconds
+                    or (last is not None and stamp <= last)):
+                self.logger.warning("[SIP snapshot] %s rejected age=[%.3f,%.3f] last=%s",
+                                    normalized, young, old, last)
+                return None
+            self._quotes.pop(normalized, None)
+            self._last_update[normalized] = stamp
+            self.logger.info("[SIP recovery] %s fresh SIP snapshot", normalized)
+            return SIPQuote(normalized, stamp, bid, ask, received=time.monotonic(), source="REST")
 
     @property
     def last_error(self) -> BaseException | None:

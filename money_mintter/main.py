@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 from datetime import datetime, timedelta, timezone
 import logging
+import time
 from math import isfinite
 import os
 
@@ -72,7 +73,9 @@ def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False
     orders = broker.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
     if positions != [] or orders != []:
         raise ValueError("Account not confirmed flat. Review positions and open orders in Alpaca.")
+    started = time.monotonic()
     clock = broker.get_clock()
+    clock_received = time.monotonic()
     if not clock.is_open:
         print(f"Market closed. Next open {clock.next_open}. Repeat during market hours for SIP checks.")
         return 3
@@ -96,6 +99,7 @@ def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False
     stream = SIPQuoteStream(key, secret, logging.getLogger(__name__),
                             max_future_skew_seconds=s.quote_max_future_skew_seconds)
     try:
+        stream.observe_clock(clock.timestamp, started, clock_received)
         quote = stream.get_latest_quote("SPY", max_age_seconds=s.quote_max_age_seconds,
                                         max_future_skew_seconds=s.quote_max_future_skew_seconds,
                                         wait_seconds=s.quote_stream_wait_seconds)
@@ -113,6 +117,7 @@ def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False
         if not pool:
             raise ValueError("No validated daily pool. Check discovery, SIP permissions and data quality.")
         scanner = live_bot.MarketScanner(pool, data, logger)
+        scanner.paper = True
         scanner.candidate_limit = min(8, s.max_deep_candidates)
         scanner.affordable_price = min(buying_power, equity * min(s.max_position_pct, s.max_single_position_pct))
         clock = broker.get_clock()

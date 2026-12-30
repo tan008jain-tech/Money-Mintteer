@@ -498,6 +498,8 @@ class MarketScanner:
         self.logger = logger
         self.data_feed = data_feed
         self._ict_cache = OrderedDict()
+        self.paper = False
+        self.previous_shortlist = (None, set())
         self.candidate_limit = 8
         self.affordable_price = float("inf")
         self.latest_snapshots: dict[str, MultiTimeframeSnapshot] = {}
@@ -871,8 +873,16 @@ class MarketScanner:
             )
         else:
             layer4_selected = select_layer4_candidates(pool_input, bars_dict, max_candidates=self.candidate_limit)
-        ranked = (opportunity.opportunity_rank(layer4_selected, bars_dict, locked_normalized)[:8]
-                  if strategy is None and can_rank_candidate else layer4_selected)
+        ranked = layer4_selected
+        if strategy is None and can_rank_candidate:
+            ranked = opportunity.opportunity_rank(
+                ranked, bars_dict, locked_normalized, paper=self.paper)[:8]
+            previous_time, previous = self.previous_shortlist
+            if self.paper and previous_time == expected_last_1m_bar_start - timedelta(minutes=1):
+                ranked = opportunity.follow_up(ranked, previous, self.candidate_limit)
+            if self.paper:
+                self.previous_shortlist = (expected_last_1m_bar_start,
+                                           {r.symbol for r in ranked[:self.candidate_limit]})
         layer4_selected = ranked[:self.candidate_limit]
         self.last_l4_selected = len(layer4_selected)
         self.logger.info(
@@ -883,6 +893,11 @@ class MarketScanner:
             # The production selector returns the complete score record. Keep
             # diagnostics tolerant of narrow injected selector doubles used by
             # isolated scanner tests and integrations.
+            if self.paper and strategy is None and isinstance(candidate, Layer4CandidateScore):
+                series = bars_dict[candidate.symbol]
+                self.logger.info("[ICT focus] %s same_time_volume=%s retest=%s",
+                                 candidate.symbol, opportunity.relative_volume(series),
+                                 opportunity.developing_retest(series))
             score = getattr(candidate, "score", None)
             activity = getattr(candidate, "s_act", None)
             spy_rs = getattr(candidate, "s_rs_spy", None)
@@ -978,6 +993,12 @@ class MarketScanner:
                     self.logger.error(f"CRITICAL: Symbol analysis error for {clean_symbol}: {sym_ex}")
             return analyzed_candidates, dashboard_stocks
         else:
+            stream = getattr(self, "quote_stream", None)
+            if stream is not None and ranked:
+                try:
+                    stream.subscribe(item.symbol for item in ranked)
+                except RuntimeError as exc:
+                    self.logger.warning("[SIP warmup] %s", exc)
             # The opening 09:30-09:35 ET five-minute candle is not complete yet.
             # Defer production ICT rather than treating the expected absence of a
             # current-session five-minute bar as a symbol acquisition failure.
@@ -1072,7 +1093,8 @@ class MarketScanner:
                         continue
                     self._ict_cache[clean_symbol] = (now_utc, acq_result)
                     self._ict_cache.move_to_end(clean_symbol)
-                    while len(self._ict_cache) > 16:
+                    history_limit = max(16, min(50, len(pool_input))) if self.paper else 16
+                    while len(self._ict_cache) > history_limit:
                         self._ict_cache.popitem(last=False)
                     self.ict_evaluation_successes += 1
 
@@ -1200,7 +1222,9 @@ class LivePortfolioManager:
                     max_future_skew_seconds=settings.quote_max_future_skew_seconds,
                     wait_seconds=settings.quote_stream_wait_seconds,
                 )
-                feed_label = "SIP WebSocket NBBO"
+                feed_label = ("SIP WebSocket or snapshot NBBO"
+                              if getattr(self.quote_stream, "snapshot_client", None) is not None
+                              else "SIP WebSocket NBBO")
             else:
                 request = StockLatestQuoteRequest(symbol_or_symbols=[symbol], feed=feed_enum)
                 response = self.stock_client.get_stock_latest_quote(request)
@@ -1226,6 +1250,10 @@ class LivePortfolioManager:
                 quote_time = quote_time.replace(tzinfo=timezone.utc)
 
             quote_age = (datetime.now(timezone.utc) - quote_time.astimezone(timezone.utc)).total_seconds()
+            if isinstance(self.quote_stream, SIPQuoteStream):
+                young, old = self.quote_stream.age_bounds(quote_time)
+                quote_age = young if young < -settings.quote_max_future_skew_seconds else old
+                feed_label = f"SIP {quote.source} NBBO"
             received = getattr(quote, "received", None)
             if isinstance(received, (float, int)):
                 self.logger.info("[SIP timing] %s exchange_age=%.3f cache_age=%.3f",
@@ -2533,6 +2561,11 @@ class LivePortfolioManager:
             event = getattr(inst, "sweep_ns", 0)
             return f"{inst.zone_type}:{event}" if event else inst.zone_type
 
+        paper = getattr(settings, "trading_mode", None) == "paper"
+
+        def admission_score(item):
+            return opportunity.paper_score(item) if paper else float(item.score)
+
         eligible: list[ICTExecutionInstruction] = []
         for inst in (item for group in grouped_instructions.values() for item in group):
             signal_time = getattr(inst, "timestamp", None)
@@ -2589,6 +2622,13 @@ class LivePortfolioManager:
                     "[REJECTED_INVALID_ICT_SIGNAL_SCORE]"
                 )
                 continue
+            signal_score = admission_score(inst)
+            if paper and getattr(inst, "context", ()):
+                wait = opportunity.paper_wait(inst)
+                self.logger.info("[ICT admission] %s signal=%s raw=%s effective=%s wait=%s",
+                                 sym, inst.timestamp, inst.score, signal_score, wait or "none")
+                if wait:
+                    continue
             if signal_score < settings.min_ict_signal_score:
                 self.logger.info(
                     f"Skipping {sym}: ICT signal score={signal_score:.2f} "
@@ -2615,11 +2655,9 @@ class LivePortfolioManager:
             try:
                 self.quote_stream.subscribe(inst.symbol for inst in eligible)
             except Exception as exc:
-                self.logger.critical(
-                    f"[SIP Quote Stream] Could not subscribe eligible execution symbols: {exc}. "
-                    "No entries will be submitted."
-                )
-                return 0
+                self.logger.warning("[SIP Quote Stream] Subscription failed: %s", exc)
+                if not isinstance(self.quote_stream, SIPQuoteStream) or self.quote_stream.snapshot_client is None:
+                    return 0
 
         attempted_symbols: set[str] = set()
         halt_batch = False
@@ -2627,6 +2665,13 @@ class LivePortfolioManager:
         def entry_allowed(instruction):
             signal_time = instruction.timestamp
             now = execution_now + timedelta(seconds=time.monotonic() - batch_start)
+            if paper and isinstance(self.quote_stream, SIPQuoteStream):
+                bounds = self.quote_stream.broker_age_bounds(signal_time)
+                if bounds is not None:
+                    if bounds[0] < 0:
+                        return False
+                    # A slow system clock must not buy an extra minute to enter.
+                    now = max(now, signal_time + timedelta(seconds=bounds[1]))
             checked = getattr(instruction, "checked_through", None)
             if checked is not None and now >= checked + timedelta(minutes=1):
                 return False  # A further 1m close must be checked for invalidation.
@@ -2641,7 +2686,7 @@ class LivePortfolioManager:
             for index, candidate in enumerate(eligible):
                 fronts.setdefault(normalize_symbol(candidate.symbol), index)
             best = max(fronts.values(), key=lambda i: (
-                float(eligible[i].score) + opportunity.priority(eligible[i], occupied_symbols),
+                admission_score(eligible[i]) + opportunity.priority(eligible[i], occupied_symbols),
                 _priority_value(eligible[i], "layer4_score"),
             ))
             inst = eligible.pop(best)
@@ -2718,6 +2763,7 @@ class LivePortfolioManager:
             reward = abs(tp_price - curr_price)
             rr = reward / risk_per_share if risk_per_share > 0 else 0.0
             metrics = {}
+            alternatives = []
             if getattr(inst, "context", ()) and risk_per_share > 0:
                 remaining = getattr(self, "flatten_at", None) or execution_now.astimezone(ZoneInfo("America/New_York")).replace(
                     hour=16, minute=0, second=0, microsecond=0)
@@ -2736,7 +2782,11 @@ class LivePortfolioManager:
                     rr = reward/risk_per_share
                 metrics, wait_reason = opportunity.assess(
                     original, curr_price, sl_price, tp_price, quote_ask-quote_bid, minutes)
-                metrics.update(original_target=original.target_price, original_rr=original.reward_risk)
+                if paper:
+                    alternatives = opportunity.nearer_targets(inst, curr_price, tp_price, minutes)
+                    metrics["nearer_targets"] = alternatives
+                metrics.update(original_target=original.target_price, original_rr=original.reward_risk,
+                               admission_score=admission_score(original))
                 self.logger.info(
                     "[ICT quote decision] %s signal=%s side=%s entry=%.4f stop=%.2f target=%.2f "
                     "score=%s confirmations=%s metrics=%s wait=%s",
@@ -3262,6 +3312,22 @@ class LivePortfolioManager:
                             1.0, filled_quantity / max(float(qty), 1.0)
                         )
                     else:
+                        # The original objective already passed all checks. Only
+                        # shorten it if the actual fill supports the alternative.
+                        # The original max(target, stop) bounds slippage for both
+                        # sides, so a closer level cannot increase modeled costs.
+                        for source, level in alternatives:
+                            if not clears_reward_floor(fill_average_price, sl_price, level,
+                                                       settings.min_reward_risk, settings.min_target_pct):
+                                continue
+                            gross = filled_quantity * abs(level-fill_average_price)
+                            if gross < settings.min_gross_to_cost_multiple * actual_round_trip_cost:
+                                continue
+                            tp_price = level
+                            actual_reward_risk = abs(level-fill_average_price)/risk_per_share
+                            inst = replace(inst, target_source=source, target_price=level,
+                                           reward_risk=actual_reward_risk)
+                            break
                         exit_side = (
                             OrderSide.SELL if alpaca_side is OrderSide.BUY else OrderSide.BUY
                         )
@@ -3876,6 +3942,7 @@ class LiveMarketBot:
                 logger=self.logger,
                 data_timeout_seconds=60.0,
                 max_future_skew_seconds=self.settings.quote_max_future_skew_seconds,
+                snapshot_client=self.stock_client if self.settings.trading_mode == "paper" else None,
             )
             apply_default_timeout(self.trading_client, self.settings.http_connect_timeout_seconds, self.settings.http_read_timeout_seconds)
             apply_default_timeout(self.stock_client, self.settings.http_connect_timeout_seconds, self.settings.http_read_timeout_seconds)
@@ -3922,6 +3989,9 @@ class LiveMarketBot:
             f"historical_cross_feed_fallback={self.settings.alpaca_allow_historical_feed_fallback}"
         )
         self.scanner = MarketScanner(self.global_universe, self.stock_client, self.logger, data_feed=data_feed_enum)
+        self.scanner.paper = self.settings.trading_mode == "paper"
+        if self.scanner.paper:
+            self.scanner.quote_stream = self.quote_stream
         self.scanner.candidate_limit = min(8, self.settings.max_deep_candidates)
         self.ict_dedup_tracker = ICTDeduplicationTracker()
         self.kill_switch = KillSwitch(
@@ -4527,7 +4597,11 @@ class LiveMarketBot:
 
             while True:
                 try:
+                    clock_started = time.monotonic()
                     clk = self.trading_client.get_clock()
+                    stream = getattr(self, "quote_stream", None)
+                    if isinstance(stream, SIPQuoteStream) and self.settings.trading_mode == "paper":
+                        stream.observe_clock(getattr(clk, "timestamp", None), clock_started)
                     if hasattr(clk, 'next_close') and clk.next_close is not None:
                         nc = clk.next_close
                         if nc.tzinfo is None:
@@ -4585,7 +4659,10 @@ class LiveMarketBot:
 
                 if flatten_at - now_fn() > timedelta(seconds=60):
                     self._review_profits(now)
-                nb = next_bar_boundary(now, minutes=1)
+                # The scanner still requires the exact completed bar. Give
+                # publication a short head start without spending 20s per minute.
+                delay = 5 if getattr(self.settings, "trading_mode", None) == "paper" else BAR_CLOSE_DELAY_SECONDS
+                nb = next_bar_boundary(now, minutes=1, delay_seconds=delay)
                 target = min(nb, cutoff if now < cutoff else flatten_at)
                 if target > now:
                     _sleep_until(target, now_fn, sleep_fn)

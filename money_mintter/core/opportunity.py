@@ -1,7 +1,9 @@
 """Point-in-time equity context. All inputs are completed bars, never session outcomes."""
 from dataclasses import replace
 from datetime import timedelta
-from math import sqrt
+from math import sqrt, isfinite
+from bisect import bisect_left
+from statistics import median
 from zoneinfo import ZoneInfo
 
 from money_mintter.core.sectors import SPOT_BTC, exposure_group
@@ -12,6 +14,8 @@ NY = ZoneInfo("America/New_York")
 
 
 def _regular(bars):
+    if not bars:
+        return []
     start = bars[-1].timestamp.astimezone(NY).replace(hour=9, minute=30, second=0, microsecond=0)
     return [bar for bar in bars if bar.timestamp >= start]
 
@@ -25,7 +29,75 @@ def _move(bars, end):
     return sample[-1].close / sample[0].close - 1
 
 
-def opportunity_rank(records, bars_by_symbol, occupied):
+def relative_volume(bars):
+    """Last five completed regular minutes vs matching NY minutes on prior dates."""
+    if not bars:
+        return None
+    end = bars[-1].timestamp.astimezone(NY)
+    if (end.hour, end.minute) < (9, 34):
+        return None
+
+    def volume(last):
+        start = last - timedelta(minutes=4)
+        idx = bisect_left(bars, start, key=lambda b: b.timestamp)
+        sample = bars[idx:idx+5]
+        if len(sample) != 5 or any(
+            b.timestamp != start + timedelta(minutes=k) or not isfinite(b.volume)
+            for k, b in enumerate(sample)
+        ):
+            return None
+        return sum(b.volume for b in sample)
+
+    current = volume(end)
+    if current is None:
+        return None
+    history = []
+    for back in range(1, 31):
+        day = end - timedelta(days=back)
+        if day.weekday() < 5:
+            value = volume(day)
+            if value and value > 0:
+                history.append(value)
+    return current/median(history) if len(history) >= 5 else None
+
+
+def developing_retest(bars):
+    """Track a recent three-candle 5m gap approaching its first 1m retest.
+
+    This cheap screen runs across the pool. Only native SIP 5m bars in the
+    full detector can confirm a sweep, displacement or executable entry.
+    """
+    tail = _regular(bars[-45:])
+    if not tail:
+        return False
+    end = tail[-1].timestamp
+    through = len(tail) - (end.minute+1) % 5
+    if through < 15:
+        return False
+    for i in range(through, max(14, through-30), -5):
+        leg = tail[i-15:]
+        if end - leg[0].timestamp != timedelta(minutes=len(leg)-1):
+            break
+        left, middle, right, since = leg[:5], leg[5:10], leg[10:15], leg[15:]
+        up = middle[-1].close > middle[0].open
+        lower = max(b.high for b in (left if up else right))
+        upper = min(b.low for b in (right if up else left))
+        if upper <= lower or any(lower <= b.close <= upper for b in since[:-1]):
+            continue
+        if up:
+            if any(b.close < lower for b in since):
+                continue
+            distance = tail[-1].close - upper
+        else:
+            if any(b.close > upper for b in since):
+                continue
+            distance = lower - tail[-1].close
+        if distance <= upper-lower:
+            return True
+    return False
+
+
+def opportunity_rank(records, bars_by_symbol, occupied, *, paper=True):
     """Blend current participation with the prior ranking. Keep one spot BTC fund."""
     ranked = []
     for rec in records:
@@ -39,7 +111,22 @@ def opportunity_rank(records, bars_by_symbol, occupied):
             participation = sum(b.volume for b in tail[-5:]) / volume if volume else 0
             # 2x the recent average volume earns the full participation bonus.
             activity = min(1, participation * len(tail) / 10)
-            rec = replace(rec, score=.8*rec.score + .1*efficiency + .1*activity)
+            score = .8*rec.score + .1*efficiency + .1*activity
+            if paper:
+                bars = bars_by_symbol[rec.symbol]
+                rvol = relative_volume(bars)
+                if rvol is not None:
+                    activity = .5*activity + .5*min(1, rvol/2)
+                # Reassign half the VWAP proximity weight to directional follow-
+                # through and developing retests. Retain the ordinary ranking for
+                # unexceptional moves without excluding them.
+                prior = tail[-6:-1]
+                breakout = ((tail[-1].close > max(b.high for b in prior) and rec.s_rs_spy > .5)
+                            or (tail[-1].close < min(b.low for b in prior) and rec.s_rs_spy < .5))
+                focus = max(float(developing_retest(bars)), float(breakout))
+                score = (.8*rec.score - .12*rec.s_location + .12*focus
+                         + .1*efficiency + .1*activity)
+            rec = replace(rec, score=score)
         ranked.append(rec)
     result = []
     btc = bool(SPOT_BTC.intersection(occupied))
@@ -50,6 +137,13 @@ def opportunity_rank(records, bars_by_symbol, occupied):
             btc = True
         result.append(rec)
     return result
+
+
+def follow_up(ranked, previous, limit):
+    """Keep the best three of five. Break remaining near ties toward continuity."""
+    head = limit - min(2, limit//2)
+    tail = ranked[head:8]
+    return ranked[:head] + sorted(tail, key=lambda r: r.symbol not in previous) + ranked[8:]
 
 
 def enrich(inst, rec, bars, benchmarks, profile):
@@ -65,6 +159,7 @@ def enrich(inst, rec, bars, benchmarks, profile):
             break  # Early close or incomplete prior session. Avoid older anchors.
     context = dict(
         open=regular[0].open, close=last.close, vwap=session_vwap(bars) or last.close,
+        last_open=last.open,
         stock=_move(regular, last.timestamp), spy=_move(benchmarks.get("SPY"), last.timestamp),
         qqq=_move(benchmarks.get("QQQ"), last.timestamp),
         sector=_move(benchmarks.get(rec.sector_etf), last.timestamp),
@@ -73,6 +168,16 @@ def enrich(inst, rec, bars, benchmarks, profile):
     if len(regular) >= 6:
         prior = regular[-6:-1]
         context.update(prior_high=max(b.high for b in prior), prior_low=min(b.low for b in prior))
+    # A recent extreme only counts after five complete minutes away from it.
+    # Never bridge gaps or carry a previous session's extreme into this window.
+    hour = regular[-60:]
+    if len(hour) >= 15 and last.timestamp-hour[0].timestamp == timedelta(minutes=len(hour)-1):
+        high = max(b.high for b in hour[:-5])
+        low = min(b.low for b in hour[:-5])
+        if high > max(b.high for b in hour[-5:]):
+            context["recent_high"] = high
+        if low < min(b.low for b in hour[-5:]):
+            context["recent_low"] = low
     if previous:
         context.update(previous=previous, gap=regular[0].open/previous-1)
     return replace(inst, context=tuple(context.items()))
@@ -80,6 +185,56 @@ def enrich(inst, rec, bars, benchmarks, profile):
 
 def direction(inst):
     return 1 if inst.side is Side.BUY else -1
+
+
+def evidence(inst):
+    c = dict(inst.context)
+    d = direction(inst)
+    pivot = c.get("prior_high" if d > 0 else "prior_low", c["close"])
+    return (d*c["stock"] > 0 and d*(c["rs"]-.5) > 0,
+            d*(c["close"]-pivot) > 0,
+            bool({"struct", "cisd"}.intersection(inst.confirmations)))
+
+
+def paper_score(inst):
+    """Keep the raw ICT score for attribution. Reprice the evidence each minute."""
+    score = float(inst.score)
+    c = dict(getattr(inst, "context", ()))
+    if not c:
+        return score
+    d = direction(inst)
+    momentum, breakout, turn = evidence(inst)
+    # Nested sweeps can describe one move. The extra point requires independent
+    # follow-through, rather than counting the same failed push twice.
+    nested = {"sweep", "sw15"}.issubset(inst.confirmations)
+    if nested and not (turn or momentum or breakout):
+        score -= 1
+    if momentum and breakout:
+        score += 1
+        if (d*(c["sector_rs"]-.5) > 0 and d*(c["close"]-c["vwap"]) > 0
+                and d*(c["close"]-c["open"]) > 0):
+            score += 1
+    return min(8.0, max(1.0, score))
+
+
+def paper_wait(inst):
+    """A price inside an imbalance is a location. Look for a reaction before entry."""
+    c = dict(getattr(inst, "context", ()))
+    if not c:
+        return ""
+    momentum, breakout, _ = evidence(inst)
+    d = direction(inst)
+    if (inst.sweep_ns and inst.timestamp_ns - inst.sweep_ns >= 60*60*10**9
+            and not (momentum and breakout)):
+        return "old sweep needs fresh directional break"
+    if inst.zone_type == "disp_fvg" and "last_open" in c:
+        # A reclaim after a wick or a close away from the gap can validate a
+        # retest on a later minute while the original instruction is actionable.
+        edge = inst.zone_top if d > 0 else inst.zone_bot
+        reclaimed = d*(c["close"]-edge) > 0
+        if not reclaimed and not breakout and d*(c["close"]-c["last_open"]) <= 0:
+            return "waiting for reaction inside gap"
+    return ""
 
 
 def priority(inst, occupied):
@@ -113,6 +268,20 @@ def profit_objective(inst, price, target, minutes):
     return target
 
 
+def nearer_targets(inst, price, target, minutes):
+    """Optional paper exits for a distant objective without a fresh momentum break."""
+    c = dict(inst.context)
+    d = direction(inst)
+    momentum, breakout, _ = evidence(inst)
+    scale = c["atr5"] * sqrt(max(1, min(minutes, 60)/5))
+    if minutes <= 0 or (momentum and breakout) or d*(target-price) <= scale:
+        return []
+    levels = ("recent_high" if d > 0 else "recent_low", "vwap", "open")
+    candidates = [(key, round(c[key], 2)) for key in levels if key in c]
+    return sorted(((key, level) for key, level in candidates if 0 < d*(level-price) <= scale),
+                  key=lambda pair: d*pair[1])
+
+
 def assess(inst, price, stop, target, spread, minutes):
     """Return executable metrics and one reason to wait, if any.
 
@@ -131,10 +300,7 @@ def assess(inst, price, stop, target, spread, minutes):
     metrics = dict(style="reversal" if counter else "continuation_or_mixed",
                    drift_r=round(drift, 4), spread_r=round(spread/risk, 4),
                    target_ranges=round(reward/scale, 3), executable_rr=round(reward/risk, 3))
-    turn = bool({"struct", "cisd"}.intersection(inst.confirmations))
-    momentum = d*c["stock"] > 0 and d*(c["rs"]-.5) > 0
-    pivot = c.get("prior_high" if d > 0 else "prior_low", c["close"])
-    breakout = d*(c["close"]-pivot) > 0
+    momentum, breakout, turn = evidence(inst)
     metrics.update(momentum=momentum, structural_shift=turn, breakout=breakout)
     if counter and not (momentum and (turn or breakout)):
         return metrics, "reversal needs directional momentum and structural confirmation"
