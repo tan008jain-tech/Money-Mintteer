@@ -287,6 +287,8 @@ class ICTExecutionInstruction:
     layer4_score: float = 0.0
     sweep_ns: int = 0
     checked_through: datetime | None = None
+    confirmations: tuple[str, ...] = ()
+    context: tuple[tuple[str, float], ...] = ()
 
 
 class InsufficientBarHistory(ValueError):
@@ -354,6 +356,8 @@ def generate_production_ict_signals(
         error_type = InsufficientBarHistory if too_short else ValueError
         raise error_type(
             "Production ICT requires at least 15 valid completed 1m and 5m bars "
+            f"(1m={len(adapter_result.b1)}, 5m={len(adapter_result.b5)}, "
+            f"{'short history' if too_short else 'invalid prices or flat ATR window'}) "
             "to derive equity-normalised thresholds."
         )
 
@@ -517,6 +521,8 @@ def generate_production_ict_signals(
                         timestamp_ns=raw_ns,
                         zone_type=zone_type,
                         score=sig["score"],
+                        confirmations=tuple(k for k in ("rej", "cisd", "sweep", "struct", "sw15")
+                                            if sig.get("has_" + k)),
                         zone_top=zone_top,
                         zone_bot=zone_bot,
                         reason=f"ict_{zone_type}_liquidity_target_{target_source}",

@@ -27,6 +27,7 @@ def _atr14(bars: Sequence[Mapping[str, float]]) -> float | None:
     if len(bars) < 15:
         return None
 
+    # Flat prints contribute zero. Only a flat *window* is unscalable.
     true_ranges: list[float] = []
     for previous, current in zip(bars[-15:-1], bars[-14:]):
         try:
@@ -36,14 +37,14 @@ def _atr14(bars: Sequence[Mapping[str, float]]) -> float | None:
         except (KeyError, TypeError, ValueError):
             return None
         values = (high, low, previous_close)
-        if any(not isfinite(value) for value in values) or high < low:
+        if any(not isfinite(value) for value in values) or high < low or min(low, previous_close) <= 0:
             return None
         true_range = max(
             high - low,
             abs(high - previous_close),
             abs(low - previous_close),
         )
-        if not isfinite(true_range) or true_range <= 0:
+        if not isfinite(true_range):
             return None
         true_ranges.append(true_range)
 

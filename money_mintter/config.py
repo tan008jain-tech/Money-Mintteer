@@ -74,6 +74,7 @@ class Settings:
     max_deep_candidates: int = field(
         default_factory=lambda: _env_int("MAX_DEEP_CANDIDATES", 5)
     )
+    # Legacy bracket engine only. Production uses min_ict_signal_score.
     min_candidate_score: float = field(
         default_factory=lambda: _env_float("MIN_CANDIDATE_SCORE", 0.60)
     )

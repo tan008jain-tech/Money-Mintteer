@@ -67,6 +67,42 @@ SECTOR_ETF_BY_SYMBOL: dict[str, str] = {
 }
 
 
+# Industry and economic proxies, not claims about legal GICS membership.
+# Keep single-factor instruments in one shortlist group, never group operating
+# companies with an ETF merely because their revenues are correlated.
+PROXIES = {
+    "SOXX": "AMAT AMD ASML AVGO CRDO INTC KLAC LRCX MRVL MU NVDA QCOM TXN ADI "
+            "MTSI LSCC ARM ASX MKSI ENTG ALAB CBRS DRAM TSM ON NXPI TER MPWR SWKS",
+    "XLK": "FLEX CLS CIEN AAOI NET DDOG NTSK CRWD DELL IONQ FROG COHR NBIS FN "
+           "CRWV OKTA ANT SNOW MDB ZS FTNT WDAY TEAM DOCU",
+    "XLY": "FIVE CHWY",
+    "XLP": "CELH",
+    "XLI": "MTZ BE",
+    "XLB": "MP",
+    "XLC": "ASTS",
+    "XLF": "HOOD CRCL COIN",
+}
+for proxy, members in PROXIES.items():
+    SECTOR_ETF_BY_SYMBOL.update(dict.fromkeys(members.split(), proxy))
+
+# Spot funds and crypto-sensitive businesses lack a comparable GICS stock
+# benchmark. Use the other liquid spot fund for the fund itself.
+SPOT_BTC = frozenset({"IBIT", "FBTC", "ARKB", "BITB", "GBTC"})
+SECTOR_ETF_BY_SYMBOL.update(dict.fromkeys(SPOT_BTC | {"MSTR", "HUT", "MARA", "RIOT"}, "IBIT"))
+SECTOR_ETF_BY_SYMBOL["IBIT"] = "FBTC"
+SECTOR_ETF_BY_SYMBOL.update(dict.fromkeys(("BMNR", "ETHA", "FETH"), "ETHA"))
+SECTOR_ETF_BY_SYMBOL["ETHA"] = "FETH"
+SECTOR_ETF_BY_SYMBOL["APLD"] = "XLK"
+
+
+def exposure_group(symbol: str) -> str:
+    if symbol in SPOT_BTC or symbol in {"MSTR", "HUT", "MARA", "RIOT", "COIN"}:
+        return "BTC"
+    if symbol in {"CIEN", "COHR", "AAOI", "FN"}:
+        return "optical"
+    return SECTOR_ETF_BY_SYMBOL.get(symbol, symbol)
+
+
 def sector_benchmarks_for_symbols(symbols: list[str]) -> tuple[str, ...]:
     """Return only the sector ETF proxies needed by the current candidate pool."""
     return tuple(

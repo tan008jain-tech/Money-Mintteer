@@ -164,7 +164,7 @@ def _relative_strength_score(
     return 0.5 + 0.5 * (z_score / (1.0 + abs(z_score)))
 
 
-def _session_vwap_location_score(bars: Sequence[Candle], *, atr: float | None = None) -> float | None:
+def session_vwap(bars: Sequence[Candle]) -> float | None:
     """Reward prices near the current regular-session VWAP, not already stretched."""
     if len(bars) < 15:
         return None
@@ -195,15 +195,19 @@ def _session_vwap_location_score(bars: Sequence[Candle], *, atr: float | None = 
         weighted_price += typical_price * volume
         total_volume += volume
 
-    if total_volume <= 0:
-        return None
+    return weighted_price / total_volume if total_volume > 0 else None
 
+
+def _session_vwap_location_score(bars: Sequence[Candle], *, atr: float | None = None) -> float | None:
+    vwap = session_vwap(bars)
+    if vwap is None:
+        return None
+    latest = bars[-1]
     if atr is None:
         atr = compute_wilder_atr_14(bars, len(bars) - 1)
     if atr is None or not isfinite(atr) or atr <= 0:
         return None
 
-    vwap = weighted_price / total_volume
     distance_in_atr = abs(float(latest.close) - vwap) / atr
     if not isfinite(distance_in_atr):
         return None
@@ -217,6 +221,7 @@ def select_layer4_candidates(
     *,
     spy_bars: Sequence[Candle] | None = None,
     sector_bars_dict: dict[str, Sequence[Candle]] | None = None,
+    include_reserves: bool = False,
 ) -> list[Layer4CandidateScore]:
     """Rank validated Layer 2 names using activity, relative strength and location.
 
@@ -340,4 +345,7 @@ def select_layer4_candidates(
         )
 
     eligible_records.sort(key=lambda item: (-item.score, item.symbol))
+    # Production reranks the complete pool before capping its working list.
+    if include_reserves:
+        return eligible_records
     return eligible_records[: min(max_candidates, 8)]

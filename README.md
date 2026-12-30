@@ -462,3 +462,36 @@ Check the Alpaca paper account directly. Reconcile and close remaining positions
 ## Disclaimer
 
 Money Mintter is experimental software for research and paper-trading evaluation. Market data may be delayed, incomplete or unavailable; paper fills may differ from live execution; fees, slippage and liquidity can materially affect results. No return is guaranteed, and no paper-trading result should be treated as a promise of future performance.
+
+### Paper decision review
+
+The ICT scanner reranks the eligible intraday pool on each completed minute.
+Recent participation and directional persistence each contribute 10% to the
+shortlist score. The original score contributes 80%. The shortlist includes
+at most one spot Bitcoin ETF. If a symbol fails evaluation, reserves can fill
+the evaluation budget up to eight attempts. A completed evaluation with no
+signal uses its slot. Missing sector comparisons remain neutral. The proxy
+map is curated and includes industry and thematic ETFs.
+
+MIN_ICT_SIGNAL_SCORE controls ICT admission. MIN_CANDIDATE_SCORE belongs to
+the legacy bracket engine. Trade priority incorporates signed market, sector,
+relative strength and session direction plus existing exposure. A reversal
+against both the open and VWAP needs aligned momentum and either a structural shift or
+a close beyond the preceding five bars. A quote that more than halves the
+original reward/risk by chasing a move requires momentum or a fresh breakout.
+The quote check measures spread and remaining stop room against original risk.
+For extended reversals, a nearer intervening session VWAP can replace a remote
+objective. The remaining range estimate uses 5-minute ATR times the square
+root of the remaining five-minute intervals to flatten. This is a heuristic.
+The new target goes through the standard cost and reward checks and is verified
+again after the fill. Position and account limits are unchanged.
+
+Search the daily log for [ICT setup], [ICT filters], [ICT quote decision],
+[ICT economics], [SIP timing] and [Profit review]. The lifecycle entry intent
+also records context, confirmations and execution metrics. Profit review uses
+only complete SIP minutes between the full entry and first exit. Missing bars
+are reported. The proposed trail follows three completed bars after a close
+at 1R and two at 2R, only locking favorable levels. A later close through that
+level records a shadow decision. The broker still manages the actual linked
+stop and target. Shadow decisions are observations, never broker fills or P&L.
+No new environment variables are required.

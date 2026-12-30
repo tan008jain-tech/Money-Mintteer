@@ -20,6 +20,7 @@ class SIPQuote:
     ask_price: float
     bid_size: float | None = None
     ask_size: float | None = None
+    received: float | None = None
 
 
 class SIPQuoteStream:
@@ -102,7 +103,7 @@ class SIPQuoteStream:
                     size = None if raw is None else float(raw)
                     sizes.append(size if size is not None and math.isfinite(size) and size >= 0 else None)
                 if 0 < bid < ask and math.isfinite(ask):
-                    self._quotes[symbol] = SIPQuote(symbol, timestamp, bid, ask, *sizes)
+                    self._quotes[symbol] = SIPQuote(symbol, timestamp, bid, ask, *sizes, received=time.monotonic())
             except (ValueError, TypeError, OverflowError):
                 pass  # The invalid update already cleared this symbol.
             self._condition.notify_all()
@@ -194,7 +195,9 @@ class SIPQuoteStream:
                     age = (
                         datetime.now(timezone.utc) - quote.timestamp
                     ).total_seconds()
-                    if -max_future_skew_seconds <= age <= max_age_seconds:
+                    # A slow wall clock must not extend the lifetime of a cached quote.
+                    residence = time.monotonic()-quote.received if quote.received is not None else 0
+                    if -max_future_skew_seconds <= age <= max_age_seconds and residence <= max_age_seconds:
                         return quote
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:

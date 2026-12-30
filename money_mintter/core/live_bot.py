@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from collections import OrderedDict
+from dataclasses import replace
 import os
 import sys
 import time
@@ -38,7 +39,9 @@ from money_mintter.core.killswitch import KillSwitch
 from money_mintter.core.risk import RiskEngine
 from money_mintter.core.session_lock import SessionLock
 from money_mintter.core.http_timeout import apply_default_timeout
-from money_mintter.core.selector import select_layer4_candidates
+from money_mintter.core.selector import select_layer4_candidates, Layer4CandidateScore
+from money_mintter.core import opportunity
+from money_mintter.core.profit_review import ProfitReview
 from money_mintter.core.sectors import sector_benchmarks_for_symbols
 from money_mintter.domain import Side
 from money_mintter.strategy import Candle, LiquiditySweepReversalStrategy, MultiTimeframeSeries, StrategyConfig, Timeframe
@@ -764,7 +767,7 @@ class MarketScanner:
         # outage or when a scanner fixture has no usable bars.
         can_rank_candidate = any(len(candles) >= 15 for candles in bars_dict.values())
         sector_etfs = sector_benchmarks_for_symbols(pool_input) if can_rank_candidate else ()
-        benchmark_symbols = ["SPY", *sector_etfs] if can_rank_candidate else []
+        benchmark_symbols = ["SPY", "QQQ", *sector_etfs] if can_rank_candidate else []
         benchmark_bars_dict: dict[str, list[Candle]] = {
             symbol: [] for symbol in benchmark_symbols
         }
@@ -861,12 +864,16 @@ class MarketScanner:
             layer4_selected = select_layer4_candidates(
                 pool_input,
                 bars_dict,
-                max_candidates=self.candidate_limit,
+                max_candidates=self.candidate_limit if strategy is not None else 8,
                 spy_bars=spy_bars or [],
                 sector_bars_dict=benchmark_bars_dict,
+                include_reserves=strategy is None,
             )
         else:
             layer4_selected = select_layer4_candidates(pool_input, bars_dict, max_candidates=self.candidate_limit)
+        ranked = (opportunity.opportunity_rank(layer4_selected, bars_dict, locked_normalized)[:8]
+                  if strategy is None and can_rank_candidate else layer4_selected)
+        layer4_selected = ranked[:self.candidate_limit]
         self.last_l4_selected = len(layer4_selected)
         self.logger.info(
             f"[Layer 4 Selector] Selected {len(layer4_selected)} candidates "
@@ -986,7 +993,13 @@ class MarketScanner:
                 return tuple(), dashboard_stocks
 
             dedup = dedup_tracker if dedup_tracker is not None else ICTDeduplicationTracker()
-            for item in layer4_selected:
+            # Backfill failed evaluations only. Do not fish for extra signals
+            # or fan out requests through a transport outage.
+            for index, item in enumerate(ranked):
+                if index >= self.candidate_limit:
+                    if self.ict_evaluation_successes >= self.candidate_limit or self.ict_connectivity_errors:
+                        break
+                    self.logger.info("[ICT reserve] rank=%d symbol=%s", index + 1, item.symbol)
                 clean_symbol = item.symbol
                 self.ict_attempts += 1
                 try:
@@ -1083,7 +1096,14 @@ class MarketScanner:
                         f"raw_entries={raw_entries} entry_mode_passes={entry_mode_passes} instructions={inst_count}"
                     )
 
+                    self.logger.info("[ICT filters] %s %s", clean_symbol, {
+                        k: v for k, v in diag.items() if k.endswith("_count") or k == "invalidated_or_gapped"
+                    })
                     for inst in instructions:
+                        profile = diag.get("equity_threshold_profile")
+                        if profile and isinstance(item, Layer4CandidateScore) and isinstance(inst, ICTExecutionInstruction):
+                            inst = opportunity.enrich(inst, item, bars_dict[clean_symbol], benchmark_bars_dict, profile)
+                        self.logger.info("[ICT setup] %s", inst)
                         ict_instructions.append(inst)
                         dashboard_stocks.append({
                             "symbol": clean_symbol,
@@ -1206,6 +1226,10 @@ class LivePortfolioManager:
                 quote_time = quote_time.replace(tzinfo=timezone.utc)
 
             quote_age = (datetime.now(timezone.utc) - quote_time.astimezone(timezone.utc)).total_seconds()
+            received = getattr(quote, "received", None)
+            if isinstance(received, (float, int)):
+                self.logger.info("[SIP timing] %s exchange_age=%.3f cache_age=%.3f",
+                                 symbol, quote_age, time.monotonic()-received)
             if quote_age < -settings.quote_max_future_skew_seconds:
                 self.logger.info(
                     f"Skipping {symbol}: future quote timestamp from {feed_label} "
@@ -2467,18 +2491,10 @@ class LivePortfolioManager:
                 return -1.0
             return value if isfinite(value) else -1.0
 
-        def ranked_fronts():
-            # Newest first per symbol. Re-rank every fallback at its own score.
-            groups = list(grouped_instructions.values())
-            for group in groups:
-                group.sort(key=_instruction_order_key, reverse=True)
-            while groups:
-                best = max(groups, key=lambda g: (
-                    _priority_value(g[0], "score"), _priority_value(g[0], "layer4_score")
-                ))
-                yield best.pop(0)
-                if not best:
-                    groups.remove(best)
+        # Newest first within a symbol. Cross-symbol priority is calculated
+        # once quotes are subscribed, and again when occupied slots change.
+        for group in grouped_instructions.values():
+            group.sort(key=_instruction_order_key, reverse=True)
 
         max_positions = settings.max_open_positions
         slots_remaining = max(0, max_positions - len(occupied_symbols))
@@ -2518,7 +2534,7 @@ class LivePortfolioManager:
             return f"{inst.zone_type}:{event}" if event else inst.zone_type
 
         eligible: list[ICTExecutionInstruction] = []
-        for inst in ranked_fronts():
+        for inst in (item for group in grouped_instructions.values() for item in group):
             signal_time = getattr(inst, "timestamp", None)
             if (
                 not isinstance(signal_time, datetime)
@@ -2618,7 +2634,17 @@ class LivePortfolioManager:
             return (0 <= (now - signal_time).total_seconds() < MAX_ICT_SIGNAL_AGE_SECONDS
                     and (cutoff is None or now < cutoff))
 
-        for inst in eligible:
+        while eligible:
+            # Recompute overlap after every successful in-batch reservation.
+            # Only compare each symbol's newest surviving instruction.
+            fronts = {}
+            for index, candidate in enumerate(eligible):
+                fronts.setdefault(normalize_symbol(candidate.symbol), index)
+            best = max(fronts.values(), key=lambda i: (
+                float(eligible[i].score) + opportunity.priority(eligible[i], occupied_symbols),
+                _priority_value(eligible[i], "layer4_score"),
+            ))
+            inst = eligible.pop(best)
             if halt_batch:
                 break
             if slots_remaining <= 0:
@@ -2627,6 +2653,7 @@ class LivePortfolioManager:
             sym = inst.symbol
             norm_sym = normalize_symbol(sym)
             if norm_sym in attempted_symbols:
+                self.logger.info("[ICT decision] %s duplicate in batch", sym)
                 continue
             signal_entry_price = float(inst.entry_price)
             side_val = inst.side
@@ -2690,6 +2717,33 @@ class LivePortfolioManager:
             risk_per_share = abs(curr_price - sl_price)
             reward = abs(tp_price - curr_price)
             rr = reward / risk_per_share if risk_per_share > 0 else 0.0
+            metrics = {}
+            if getattr(inst, "context", ()) and risk_per_share > 0:
+                remaining = getattr(self, "flatten_at", None) or execution_now.astimezone(ZoneInfo("America/New_York")).replace(
+                    hour=16, minute=0, second=0, microsecond=0)
+                minutes = (remaining - execution_now).total_seconds()/60
+                # Refresh profit objective before sizing, applying the same
+                # reward floors, cost model and post-fill checks to both exits.
+                original = inst
+                revised = opportunity.profit_objective(original, curr_price, tp_price, minutes)
+                if revised != tp_price:
+                    self.logger.info("[ICT target] %s structure=%.2f session_vwap=%.2f",
+                                     sym, tp_price, revised)
+                    inst = replace(inst, target_source="session_vwap", target_price=revised,
+                                               reward_risk=abs(revised-curr_price)/risk_per_share)
+                    tp_price = revised
+                    reward = abs(tp_price-curr_price)
+                    rr = reward/risk_per_share
+                metrics, wait_reason = opportunity.assess(
+                    original, curr_price, sl_price, tp_price, quote_ask-quote_bid, minutes)
+                metrics.update(original_target=original.target_price, original_rr=original.reward_risk)
+                self.logger.info(
+                    "[ICT quote decision] %s signal=%s side=%s entry=%.4f stop=%.2f target=%.2f "
+                    "score=%s confirmations=%s metrics=%s wait=%s",
+                    sym, inst.timestamp, side_val, curr_price, sl_price, tp_price, inst.score,
+                    inst.confirmations, metrics, wait_reason or "none")
+                if wait_reason:
+                    continue
             if not clears_reward_floor(curr_price, sl_price, tp_price, settings.min_reward_risk,
                                        settings.min_target_pct):
                 self.logger.info(
@@ -2777,6 +2831,10 @@ class LivePortfolioManager:
                 expected_round_trip_cost = round_trip_commission + qty * (
                     expected_exit_spread_per_share + expected_exit_slippage_per_share
                 )
+                stress_rr = (gross_target_profit-expected_round_trip_cost) / (
+                    qty*risk_per_share+expected_round_trip_cost)
+                self.logger.info("[ICT economics] %s qty=%d gross=%.3f estimated_cost=%.3f stressed_RR=%.3f",
+                                 sym, qty, gross_target_profit, expected_round_trip_cost, stress_rr)
                 minimum_gross_profit = (
                     settings.min_gross_to_cost_multiple * expected_round_trip_cost
                 )
@@ -2820,6 +2878,10 @@ class LivePortfolioManager:
                             signal_timestamp=inst.timestamp.isoformat(),
                             signal_timestamp_ns=inst.timestamp_ns,
                             sweep_ns=getattr(inst, "sweep_ns", 0),
+                            execution_metrics=metrics,
+                            ict_score=inst.score,
+                            confirmations=list(getattr(inst, "confirmations", ())),
+                            context=dict(getattr(inst, "context", ())),
                             signal_entry_price=signal_entry_price,
                             executable_reference_price=curr_price,
                             estimated_round_trip_cost_per_share_usd=(
@@ -3821,6 +3883,7 @@ class LiveMarketBot:
             self.logger.error(f"Critical initialization error: {exc}")
             sys.exit(1)
 
+        self.profit_review = ProfitReview()
         self.order_journal = OrderLifecycleJournal(
             os.path.join(os.getenv("MM_LOG_DIR", "logs"), "order_lifecycle.jsonl")
         )
@@ -4280,6 +4343,14 @@ class LiveMarketBot:
         except KeyboardInterrupt:
             print("\nMaster Blueprint Trading Engine stopped gracefully.")
 
+    def _review_profits(self, now):
+        if not hasattr(self, "profit_review"):
+            return
+        try:
+            self.profit_review.update(self.order_journal, self.stock_client, now, self.logger)
+        except Exception as exc:
+            self.logger.warning("[Profit review] Incomplete observations: %s", exc)
+
     def run_session(self, now_fn=None, sleep_fn=None) -> dict:
         if now_fn is None:
             now_fn = lambda: datetime.now(timezone.utc)
@@ -4485,6 +4556,7 @@ class LiveMarketBot:
                     break
 
                 self.portfolio_manager.entry_cutoff = cutoff
+                self.portfolio_manager.flatten_at = flatten_at
                 if now >= cutoff:
                     try:
                         self.run_cycle(now, monitor_only=True)
@@ -4511,6 +4583,8 @@ class LiveMarketBot:
                         sleep_fn(10)
                         continue
 
+                if flatten_at - now_fn() > timedelta(seconds=60):
+                    self._review_profits(now)
                 nb = next_bar_boundary(now, minutes=1)
                 target = min(nb, cutoff if now < cutoff else flatten_at)
                 if target > now:
@@ -4569,6 +4643,8 @@ class LiveMarketBot:
             if report_end >= session_start:
                 try:
                     reconciliation_ok = self.portfolio_manager.reconcile_order_journal()
+                    if reconciliation_ok:
+                        self._review_profits(report_end)
                 except Exception as exc:
                     reconciliation_ok = False
                     self.logger.warning(f"[Order Journal] Final fill reconciliation failed: {exc}")
