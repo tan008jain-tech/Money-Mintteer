@@ -500,6 +500,9 @@ class MarketScanner:
         self._ict_cache = OrderedDict()
         self.paper = False
         self.previous_shortlist = (None, set())
+        self.paper_settings = None
+        self.ranking_budget = 0.0
+        self.reaction_watch: dict[str, tuple[datetime, float]] = {}
         self.candidate_limit = 8
         self.affordable_price = float("inf")
         self.latest_snapshots: dict[str, MultiTimeframeSnapshot] = {}
@@ -519,6 +522,41 @@ class MarketScanner:
         self.ict_instructions = 0
         self.last_l2_eligible = 0
         self.last_l4_selected = 0
+
+    def set_paper_budget(self, settings, equity, buying_power, exposure=0.0, occupied=0):
+        self.paper_settings = settings
+        self.affordable_price = min(buying_power, equity*min(settings.max_position_pct,
+                                                             settings.max_single_position_pct))
+        slots = settings.max_open_positions - occupied
+        available = max(0.0, min(buying_power, equity-exposure))
+        self.ranking_budget = min(self.affordable_price, available/slots) if slots > 0 else 0.0
+
+    def _paper_shortlist(self, ranked, now, last_bar, bars_by_symbol=None):
+        self.reaction_watch = {sym: watch for sym, watch in self.reaction_watch.items()
+                               if now < watch[0]}
+        previous_time, previous = self.previous_shortlist
+        if previous_time != last_bar - timedelta(minutes=1):
+            previous = set()
+        ranked = opportunity.follow_up(ranked, previous, self.candidate_limit,
+                                       self.reaction_watch, bars_by_symbol)
+        selected = {r.symbol for r in ranked[:self.candidate_limit]}
+        self.previous_shortlist = (last_bar, selected)
+        if self.reaction_watch:
+            self.logger.info("[ICT watch] active=%s revisiting=%s",
+                             sorted(self.reaction_watch), sorted(selected.intersection(self.reaction_watch)))
+        return ranked[:8]
+
+    def _watch_reaction(self, inst):
+        if inst.is_diagnostic or not inst.context or opportunity.paper_wait(inst) != opportunity.REACTION_WAIT:
+            return
+        score = opportunity.paper_score(inst)
+        if score < getattr(self.paper_settings, "min_ict_signal_score", 4):
+            return
+        # Repeated observations cannot extend the original signal lifetime.
+        deadline = inst.timestamp.astimezone(timezone.utc) + timedelta(seconds=MAX_ICT_SIGNAL_AGE_SECONDS)
+        value = (deadline, -score)
+        self.reaction_watch[inst.symbol] = min(value, self.reaction_watch.get(inst.symbol, value))
+        self.logger.info("[ICT watch] %s awaiting reaction until %s", inst.symbol, deadline.isoformat())
 
     @staticmethod
     def is_session_open(symbol: str, now_utc: datetime) -> tuple[bool, str]:
@@ -876,13 +914,10 @@ class MarketScanner:
         ranked = layer4_selected
         if strategy is None and can_rank_candidate:
             ranked = opportunity.opportunity_rank(
-                ranked, bars_dict, locked_normalized, paper=self.paper)[:8]
-            previous_time, previous = self.previous_shortlist
-            if self.paper and previous_time == expected_last_1m_bar_start - timedelta(minutes=1):
-                ranked = opportunity.follow_up(ranked, previous, self.candidate_limit)
-            if self.paper:
-                self.previous_shortlist = (expected_last_1m_bar_start,
-                                           {r.symbol for r in ranked[:self.candidate_limit]})
+                ranked, bars_dict, locked_normalized, paper=self.paper,
+                budget=self.ranking_budget, settings=self.paper_settings)
+            ranked = (self._paper_shortlist(ranked, now_utc, expected_last_1m_bar_start, bars_dict)
+                      if self.paper else ranked[:8])
         layer4_selected = ranked[:self.candidate_limit]
         self.last_l4_selected = len(layer4_selected)
         self.logger.info(
@@ -895,9 +930,10 @@ class MarketScanner:
             # isolated scanner tests and integrations.
             if self.paper and strategy is None and isinstance(candidate, Layer4CandidateScore):
                 series = bars_dict[candidate.symbol]
-                self.logger.info("[ICT focus] %s same_time_volume=%s retest=%s",
+                self.logger.info("[ICT focus] %s same_time_volume=%s retest=%s range_cost_coverage=%s",
                                  candidate.symbol, opportunity.relative_volume(series),
-                                 opportunity.developing_retest(series))
+                                 opportunity.developing_retest(series),
+                                 opportunity.range_cost_coverage(series, self.ranking_budget, self.paper_settings))
             score = getattr(candidate, "score", None)
             activity = getattr(candidate, "s_act", None)
             spy_rs = getattr(candidate, "s_rs_spy", None)
@@ -1121,10 +1157,15 @@ class MarketScanner:
                     self.logger.info("[ICT filters] %s %s", clean_symbol, {
                         k: v for k, v in diag.items() if k.endswith("_count") or k == "invalidated_or_gapped"
                     })
+                    # A successful fresh evaluation supersedes any prior watch.
+                    # Expiry, invalidation, deduplication and the new bar all apply.
+                    self.reaction_watch.pop(clean_symbol, None)
                     for inst in instructions:
                         profile = diag.get("equity_threshold_profile")
                         if profile and isinstance(item, Layer4CandidateScore) and isinstance(inst, ICTExecutionInstruction):
                             inst = opportunity.enrich(inst, item, bars_dict[clean_symbol], benchmark_bars_dict, profile)
+                        if self.paper and isinstance(inst, ICTExecutionInstruction):
+                            self._watch_reaction(inst)
                         self.logger.info("[ICT setup] %s", inst)
                         ict_instructions.append(inst)
                         dashboard_stocks.append({
@@ -2442,7 +2483,9 @@ class LivePortfolioManager:
             return 0
 
         journal = getattr(self, "order_journal", None)
-        if journal is not None and settings.loss_streak_cooldown_minutes > 0:
+        paper = getattr(settings, "trading_mode", None) == "paper"
+        # Validate ownership, matched fills and protection even without a pause.
+        if journal is not None:
             try:
                 outcomes = journal.closed_trade_outcomes(require_reconciled=True)
                 for outcome in outcomes:
@@ -2458,13 +2501,13 @@ class LivePortfolioManager:
             except Exception as exc:
                 self.order_journal_healthy = False
                 self.logger.critical(
-                    f"[Risk] Could not derive a reconciled closed-trade loss streak from the lifecycle journal: "
+                    f"[Risk] Could not reconcile closed trades from the lifecycle journal: "
                     f"{exc}. New entries are disabled."
                 )
                 return 0
             streak_size = settings.max_consecutive_losses
             recent = outcomes[-streak_size:]
-            if len(recent) >= streak_size:
+            if not paper and settings.loss_streak_cooldown_minutes > 0 and len(recent) >= streak_size:
                 # Use actual matched-fill gross P&L only. Estimated costs are useful
                 # for admission/reporting, but are not realised trade outcomes.
                 if all(float(outcome["realized_gross_pnl_usd"]) <= 0.0 for outcome in recent):
@@ -2560,8 +2603,6 @@ class LivePortfolioManager:
         def zone_key(inst):
             event = getattr(inst, "sweep_ns", 0)
             return f"{inst.zone_type}:{event}" if event else inst.zone_type
-
-        paper = getattr(settings, "trading_mode", None) == "paper"
 
         def admission_score(item):
             return opportunity.paper_score(item) if paper else float(item.score)
@@ -2768,22 +2809,33 @@ class LivePortfolioManager:
                 remaining = getattr(self, "flatten_at", None) or execution_now.astimezone(ZoneInfo("America/New_York")).replace(
                     hour=16, minute=0, second=0, microsecond=0)
                 minutes = (remaining - execution_now).total_seconds()/60
-                # Refresh profit objective before sizing, applying the same
-                # reward floors, cost model and post-fill checks to both exits.
+                # Paper keeps an admissible structural plan through sizing and
+                # fill validation. Optional exits compete only after a valid fill.
                 original = inst
-                revised = opportunity.profit_objective(original, curr_price, tp_price, minutes)
-                if revised != tp_price:
-                    self.logger.info("[ICT target] %s structure=%.2f session_vwap=%.2f",
-                                     sym, tp_price, revised)
-                    inst = replace(inst, target_source="session_vwap", target_price=revised,
-                                               reward_risk=abs(revised-curr_price)/risk_per_share)
-                    tp_price = revised
-                    reward = abs(tp_price-curr_price)
-                    rr = reward/risk_per_share
+                spread = quote_ask - quote_bid
                 metrics, wait_reason = opportunity.assess(
-                    original, curr_price, sl_price, tp_price, quote_ask-quote_bid, minutes)
+                    original, curr_price, sl_price, tp_price, spread, minutes)
+                if not paper or wait_reason:
+                    # Keep the original live policy. In paper mode VWAP can still
+                    # rescue an excessively distant plan, subject to every check.
+                    revised = opportunity.profit_objective(original, curr_price, tp_price, minutes)
+                    if revised != tp_price:
+                        self.logger.info("[ICT target] %s structure=%.2f session_vwap=%.2f",
+                                         sym, tp_price, revised)
+                        tp_price = revised
+                        reward = abs(tp_price-curr_price)
+                        rr = reward/risk_per_share
+                        inst = replace(original, target_source="session_vwap", target_price=revised,
+                                       reward_risk=rr)
+                        metrics, wait_reason = opportunity.assess(
+                            original, curr_price, sl_price, tp_price, spread, minutes)
                 if paper:
-                    alternatives = opportunity.nearer_targets(inst, curr_price, tp_price, minutes)
+                    alternatives = [
+                        (source, level) for source, level in
+                        opportunity.nearer_targets(inst, curr_price, tp_price, minutes)
+                        if clears_reward_floor(curr_price, sl_price, level,
+                                               settings.min_reward_risk, settings.min_target_pct)
+                    ]
                     metrics["nearer_targets"] = alternatives
                 metrics.update(original_target=original.target_price, original_rr=original.reward_risk,
                                admission_score=admission_score(original))
@@ -4304,10 +4356,16 @@ class LiveMarketBot:
             )
         else:
             dedup = getattr(self, 'ict_dedup_tracker', None)
+            open_exposure = sum(p.get("quantity", 0.0)*p.get("current_price", p.get("entry_price", 0.0))
+                                for p in open_positions)
             if isinstance(self.scanner, MarketScanner):
-                self.scanner.affordable_price = min(
-                    buying_power, account_equity * min(self.settings.max_position_pct, self.settings.max_single_position_pct)
-                )
+                if self.scanner.paper:
+                    self.scanner.set_paper_budget(self.settings, account_equity, buying_power,
+                                                  open_exposure, len(locked_normalized))
+                else:
+                    self.scanner.affordable_price = min(
+                        buying_power, account_equity * min(self.settings.max_position_pct,
+                                                         self.settings.max_single_position_pct))
             ict_instructions, dashboard_stocks = self.scanner.scan_universe(now_utc, locked_symbols_raw, dedup_tracker=dedup)
 
             if getattr(self.scanner, "benchmark_unavailable", False) is True:
@@ -4338,8 +4396,6 @@ class LiveMarketBot:
                 self.latest_state["analyzed_stocks"] = dashboard_stocks
 
             bar_time = now_utc.replace(second=0, microsecond=0)
-
-            open_exposure = sum(p.get("quantity", 0.0) * p.get("current_price", p.get("entry_price", 0.0)) for p in open_positions)
 
             orders_sent = self.portfolio_manager.submit_ict_instructions(
                 ict_instructions,

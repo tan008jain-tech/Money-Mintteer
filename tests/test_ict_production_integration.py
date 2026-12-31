@@ -1475,7 +1475,8 @@ def test_ict_oco_rejection_triggers_emergency_flatten_for_filled_quantity() -> N
     assert unprotected_reasons
 
 
-def test_ict_entry_cooldown_blocks_after_three_realized_gross_losses(tmp_path):
+@pytest.mark.parametrize("mode,expected_quotes", [("paper", 1), ("live", 0)])
+def test_only_live_pauses_after_three_realized_gross_losses(tmp_path, mode, expected_quotes):
     from money_mintter.core.order_journal import OrderLifecycleJournal
 
     now = datetime.now(timezone.utc)
@@ -1560,8 +1561,11 @@ def test_ict_entry_cooldown_blocks_after_three_realized_gross_losses(tmp_path):
         )
 
     class QuoteClient:
+        calls = 0
+
         def get_stock_latest_quote(self, request):
-            raise AssertionError("cooldown must reject before quote retrieval")
+            self.calls += 1
+            return {}
 
     class Broker:
         def submit_order(self, request):
@@ -1593,10 +1597,13 @@ def test_ict_entry_cooldown_blocks_after_three_realized_gross_losses(tmp_path):
         [instruction],
         set(),
         100_000.0,
-        Settings(max_consecutive_losses=3, loss_streak_cooldown_minutes=60),
+        Settings(trading_mode=mode, max_consecutive_losses=3, loss_streak_cooldown_minutes=60,
+                 alpaca_base_url="https://paper-api.alpaca.markets" if mode == "paper"
+                 else "https://api.alpaca.markets"),
         execution_time_utc=now,
     )
     assert sent == 0
+    assert manager.stock_client.calls == expected_quotes
 
 
 def test_estimated_cost_losses_do_not_override_positive_realized_gross_pnl(tmp_path):
@@ -1730,7 +1737,8 @@ def test_estimated_cost_losses_do_not_override_positive_realized_gross_pnl(tmp_p
     assert quote_client.calls == 1
 
 
-def test_loss_streak_fails_closed_when_protective_intent_is_unresolved(tmp_path):
+@pytest.mark.parametrize("minutes", [0, 60])
+def test_unresolved_protection_blocks_paper_even_without_cooldown(tmp_path, minutes):
     from money_mintter.core.order_journal import OrderLifecycleJournal
 
     journal = OrderLifecycleJournal(tmp_path / "unresolved-protection.jsonl")
@@ -1780,7 +1788,7 @@ def test_loss_streak_fails_closed_when_protective_intent_is_unresolved(tmp_path)
         [instruction],
         set(),
         100_000.0,
-        Settings(max_consecutive_losses=3, loss_streak_cooldown_minutes=60),
+        Settings(trading_mode="paper", max_consecutive_losses=3, loss_streak_cooldown_minutes=minutes),
     )
     assert sent == 0
     assert quote_client.calls == 0
@@ -1926,3 +1934,32 @@ def test_paper_broker_clock_prevents_submission_on_expired_bar():
     assert manager.submit_ict_instructions([inst], set(), 2500, Settings(trading_mode="paper"),
                                            execution_time_utc=now) == 0
     assert not broker.requests
+
+
+@pytest.mark.parametrize("d", [1, -1])
+@pytest.mark.parametrize("offset,qty,expected", [
+    (.01, "4", 4),     # VWAP fails minimum RR
+    (1.5, "1", 4),     # VWAP fails costs on a partial fill
+    (1.5, "4", 1.5),   # viable nearer VWAP
+])
+def test_paper_reversal_cannot_lose_valid_structure_to_vwap(d, offset, qty, expected):
+    now = datetime(2026, 12, 30, 20, 28, tzinfo=timezone.utc)
+    broker = FakeExecutionTradingClient(filled_qty=qty, filled_avg_price="100")
+    quote = (99.99, 100) if d > 0 else (100, 100.01)
+    pm = LivePortfolioManager(broker, logging.getLogger(),
+                              stock_client=FakeQuoteClient(quote_overrides={"ABC": quote}))
+    pm.flatten_at = now + timedelta(minutes=27)
+    ctx = dict(open=100+d, vwap=100+d*offset, close=100, stock=.01*d,
+               rs=.5+.1*d, sector_rs=.5, atr5=.8, spy=0, qqq=0, sector=0)
+    inst = ICTExecutionInstruction(
+        symbol="ABC", side=Side.BUY if d > 0 else Side.SELL, entry_price=100,
+        stop_price=100-d, target_price=100+4*d, risk_pts=1, reward_risk=4,
+        timestamp=now, timestamp_ns=int(now.timestamp()*1e9), zone_type="ifvg",
+        score=5, zone_top=101, zone_bot=99, reason="reversal", confirmations=("cisd",),
+        context=tuple(ctx.items()))
+    assert pm.submit_ict_instructions([inst], set(), 2500, Settings(trading_mode="paper"),
+                                      execution_time_utc=now) == 1
+    assert broker.entry_count == broker.oco_count == 1 and broker.emergency_count == 0
+    oco = broker.requests[-1]
+    assert oco.take_profit.limit_price == 100+d*expected
+    assert oco.stop_loss.stop_price == 100-d and oco.qty == float(qty)

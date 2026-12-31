@@ -97,7 +97,47 @@ def developing_retest(bars):
     return False
 
 
-def opportunity_rank(records, bars_by_symbol, occupied, *, paper=True):
+def fresh_focus(bars, record):
+    """A new retest approach or first directional break, using completed bars only."""
+    tail = _regular(bars[-7:])
+    if len(tail) < 7 or tail[-1].timestamp-tail[0].timestamp != timedelta(minutes=6):
+        return False
+    if developing_retest(bars) and not developing_retest(bars[-46:-1]):
+        return True
+    prior = tail[1:-1]
+    before = tail[:-2]
+    if record.s_rs_spy > .5:
+        return (tail[-1].close > max(b.high for b in prior)
+                and tail[-2].close <= max(b.high for b in before))
+    return (record.s_rs_spy < .5 and tail[-1].close < min(b.low for b in prior)
+            and tail[-2].close >= min(b.low for b in before))
+
+
+def range_cost_coverage(bars, budget, settings):
+    """Ranking proxy only. Compare recent range at whole-share size with the cost floor.
+
+    Direction, exact stop, future quote spread and filled quantity are unknown.
+    Missing or incomplete windows remain neutral.
+    """
+    if settings is None or not isfinite(budget) or budget <= 0:
+        return None
+    tail = _regular(bars[-15:])
+    if len(tail) != 15 or tail[-1].timestamp-tail[0].timestamp != timedelta(minutes=14):
+        return None
+    price = tail[-1].close
+    if not isfinite(price) or price <= 0:
+        return None
+    qty = int(budget / price)
+    fees = 2*max(settings.commission_per_order_usd, settings.commission_per_share_usd*qty)
+    slip = qty*price*settings.paper_slippage_bps/10_000
+    floor = settings.min_gross_to_cost_multiple*(fees+slip)
+    if floor <= 0:
+        return None
+    span = max(b.high for b in tail) - min(b.low for b in tail)
+    return qty*span/floor if isfinite(span) and span >= 0 else None
+
+
+def opportunity_rank(records, bars_by_symbol, occupied, *, paper=True, budget=0, settings=None):
     """Blend current participation with the prior ranking. Keep one spot BTC fund."""
     ranked = []
     for rec in records:
@@ -126,6 +166,10 @@ def opportunity_rank(records, bars_by_symbol, occupied, *, paper=True):
                 focus = max(float(developing_retest(bars)), float(breakout))
                 score = (.8*rec.score - .12*rec.s_location + .12*focus
                          + .1*efficiency + .1*activity)
+                coverage = range_cost_coverage(bars, budget, settings)
+                if coverage is not None:
+                    # Cap the penalty at the weight of one participation factor.
+                    score = max(0.0, score - .1*max(0.0, 1-coverage))
             rec = replace(rec, score=score)
         ranked.append(rec)
     result = []
@@ -139,11 +183,27 @@ def opportunity_rank(records, bars_by_symbol, occupied, *, paper=True):
     return result
 
 
-def follow_up(ranked, previous, limit):
-    """Keep the best three of five. Break remaining near ties toward continuity."""
+def follow_up(ranked, previous, limit, watching=None, bars_by_symbol=None):
+    """Preserve discovery slots and revisit eligible reactions before ordinary repeats."""
     head = limit - min(2, limit//2)
-    tail = ranked[head:8]
-    return ranked[:head] + sorted(tail, key=lambda r: r.symbol not in previous) + ranked[8:]
+    watching = watching or {}
+    # Start from today's fresh eligible pool, never from a stored instruction.
+    # An active watch can be outside the usual eight-name working list.
+    watched = [r for r in ranked[head:] if r.symbol in watching]
+    watched.sort(key=lambda r: watching[r.symbol])  # earliest expiry, then strongest
+    chosen = {r.symbol for r in watched[:limit-head]}
+    tail = [r for r in ranked[head:8] if r.symbol not in chosen]
+    # Give one newly developing name in the top eight precedence over
+    # ordinary repeats. Existing watches and the leaders always come first.
+    fresh = None
+    if previous and bars_by_symbol and len(chosen) < limit-head:
+        fresh = next((r.symbol for r in ranked[:8]
+                      if r.symbol not in previous and r.symbol not in watching
+                      and isinstance(r, Layer4CandidateScore)
+                      and fresh_focus(bars_by_symbol.get(r.symbol, ()), r)), None)
+    tail.sort(key=lambda r: (r.symbol != fresh, r.symbol not in previous))
+    remainder = [r for r in ranked[8:] if r.symbol not in chosen]
+    return ranked[:head] + watched[:limit-head] + tail + remainder
 
 
 def enrich(inst, rec, bars, benchmarks, profile):
@@ -217,6 +277,9 @@ def paper_score(inst):
     return min(8.0, max(1.0, score))
 
 
+REACTION_WAIT = "waiting for reaction inside gap"
+
+
 def paper_wait(inst):
     """A price inside an imbalance is a location. Look for a reaction before entry."""
     c = dict(getattr(inst, "context", ()))
@@ -233,7 +296,7 @@ def paper_wait(inst):
         edge = inst.zone_top if d > 0 else inst.zone_bot
         reclaimed = d*(c["close"]-edge) > 0
         if not reclaimed and not breakout and d*(c["close"]-c["last_open"]) <= 0:
-            return "waiting for reaction inside gap"
+            return REACTION_WAIT
     return ""
 
 

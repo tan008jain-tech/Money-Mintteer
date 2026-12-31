@@ -138,3 +138,78 @@ def test_newer_locked_snapshot_invalidates_concurrent_older_stream_quote():
     for _ in range(2):
         assert stream.get_latest_quote("ABC", max_age_seconds=10, wait_seconds=0) is None
     assert "ABC" not in stream._quotes
+
+
+def test_reaction_watch_can_return_from_outside_eight_without_renewing_expiry():
+    from money_mintter.core.live_bot import MarketScanner
+    from money_mintter.domain import Side
+
+    scan = MarketScanner([], None, logging.getLogger())
+    scan.candidate_limit = 5
+    start = datetime(2026, 12, 30, 20, 11, tzinfo=timezone.utc)
+    ranked = [NS(symbol=s) for s in "ABCDEFGHIJK"]
+    ctx = dict(last_open=32.92, close=32.88, prior_high=32.965, rs=.7, stock=.002)
+    signal = NS(symbol="K", is_diagnostic=False, timestamp=start, timestamp_ns=int(start.timestamp()*1e9),
+                sweep_ns=0, context=ctx, side=Side.BUY, score=6, confirmations=("cisd",),
+                zone_type="disp_fvg", zone_top=32.915, zone_bot=32.88)
+
+    def shortlist(seconds, names=ranked):
+        t = start + timedelta(seconds=seconds)
+        return "".join(r.symbol for r in scan._paper_shortlist(names, t, t-timedelta(minutes=1)))
+
+    scan._watch_reaction(signal)
+    assert "K" not in shortlist(60, ranked[:-1])
+    assert shortlist(120)[:4] == "ABCK"
+    scan._watch_reaction(signal)
+    assert "K" in shortlist(299)[:5]
+    assert "K" not in shortlist(300)
+    assert not scan.reaction_watch
+    signal.score = 3
+    scan._watch_reaction(signal)
+    assert not scan.reaction_watch
+
+
+def test_multiple_reactions_preserve_fresh_leaders_and_budget():
+    from money_mintter.core.opportunity import follow_up
+    ranked = [NS(symbol=s) for s in "ABCDEFGHIJK"]
+    active = {"J": (2, -6), "I": (1, -4), "K": (2, -7)}
+    result = follow_up(ranked, {"E", "F"}, 5, active)[:8]
+    assert "".join(r.symbol for r in result) == "ABCIKEFD"
+
+
+def test_ranking_uses_real_slot_budget_whole_shares_and_completed_minutes():
+    from money_mintter.config import Settings
+    from money_mintter.core.live_bot import MarketScanner
+    from money_mintter.core.opportunity import range_cost_coverage
+    from money_mintter.strategy.candles import Candle
+
+    s = Settings(min_gross_to_cost_multiple=3, commission_per_order_usd=.35,
+                 commission_per_share_usd=.0035, paper_slippage_bps=5, max_open_positions=5)
+    scan = MarketScanner([], None, logging.getLogger())
+    scan.set_paper_budget(s, 2500, 5000, exposure=900, occupied=1)
+    assert scan.ranking_budget == 400
+    start = datetime(2026, 12, 30, 19, tzinfo=timezone.utc)
+    bars = [Candle("ABC", start+timedelta(minutes=k), 201, 201.75, 200.25, 201, 500)
+            for k in range(15)]
+    assert range_cost_coverage(bars, 400, s) < 1 < range_cost_coverage(bars, 402, s)
+    assert range_cost_coverage(bars[:-1], 400, s) is None
+    assert range_cost_coverage(bars, 0, s) is None
+    assert range_cost_coverage(bars, 400, Settings(min_gross_to_cost_multiple=0)) is None
+
+
+def test_first_break_gets_one_slot_after_watch_and_never_bridges_missing_minutes():
+    from money_mintter.core.opportunity import follow_up, fresh_focus
+    from money_mintter.core.selector import Layer4CandidateScore
+    from money_mintter.strategy.candles import Candle
+
+    start = datetime(2026, 12, 30, 19, tzinfo=timezone.utc)
+    for d in (1, -1):
+        ranked = [Layer4CandidateScore(s, .5, 1, 1, .5, .5, .5+.1*d, .5, .5, None,
+                                       True, True, False, True) for s in "ABCDEFGHI"]
+        bars = [Candle("G", start+timedelta(minutes=k), p, p+.1, p-.1, p, 100)
+                for k,p in enumerate([10]*6+[10+d, 10+2*d])]
+        assert fresh_focus(bars[:-1], ranked[6])
+        assert not fresh_focus(bars, ranked[6])
+        assert not fresh_focus(bars[:3]+bars[4:], ranked[6])
+        items = follow_up(ranked, set("ABCDE"), 5, {"I": (1, -6)}, {"G": bars[:-1]})
+        assert "".join(r.symbol for r in items[:5]) == "ABCIG"

@@ -465,6 +465,13 @@ Money Mintter is experimental software for research and paper-trading evaluation
 
 ### Paper decision review
 
+Paper trading no longer pauses entries after a losing streak, including after
+a restart with previous sessions in the journal. The existing
+`MAX_CONSECUTIVE_LOSSES` and `LOSS_STREAK_COOLDOWN_MINUTES` settings still
+apply to live mode. Broker reconciliation, journal ownership checks, duplicate
+prevention, exposure limits, daily loss limits and outage handling still apply
+in paper mode. This change can increase the number of losses on a bad day.
+
 The default paper session ranks the pool each minute and evaluates five names.
 A failed evaluation can use a reserve, up to eight attempts in total. At most
 one spot Bitcoin ETF can join the shortlist. An empty result still uses an
@@ -475,10 +482,22 @@ Paper ranking assigns 12 percentage points of the former VWAP proximity weight
 to a directional break or approach to a recent gap retest. Directional
 persistence and participation each have a 10% weight. When five matching prior
 sessions are available, participation also compares the last five minutes of
-volume with the same New York time on those days. With five slots, the top
-three keep their ranks. Recent selections still in the top eight get priority
-for the remaining two. Only the full native-bar ICT evaluation can authorize
-a setup. The focus indicator alone cannot create an order.
+volume with the same New York time on those days.
+
+The paper ranking also estimates whole shares affordable per available slot.
+It compares the last 15 complete minutes of price range at that size with
+the configured gross-to-cost floor using commission and estimated slippage.
+Coverage below one reduces the ranking score by up to 0.10. This estimate
+never removes a name. Missing history stays neutral. Actual spread, risk,
+share count and reward are checked separately before execution.
+
+With five slots, the top three keep their ranks. Up to two other slots can
+revisit eligible setups waiting for a reaction, even outside the top eight.
+Watches are held in memory and end at the original five-minute signal deadline.
+An earlier watch carries only a symbol, deadline and priority. Every revisit
+requires a fresh native-bar evaluation. A valid new break or developing retest
+in the top eight can take priority over an ordinary repeat for one available
+slot. Search the log for `[ICT watch]` and `[ICT focus]` to review selection.
 
 The session requests SIP streaming quotes for up to eight candidates before
 deep evaluation. After a stream miss it waits up to one second in total for
@@ -498,9 +517,11 @@ a reaction while the setup remains valid. Normal expiry, borrow, risk and
 position limits still apply. Search for `[ICT setup]`, `[ICT focus]`,
 `[ICT admission]`, `[ICT quote decision]` and `[ICT economics]`.
 
-Extended reversals can use an intervening VWAP before sizing. In paper mode,
-a distant objective without a fresh momentum break can also use a nearer
-recent high or low, VWAP or session open. The range estimate uses five-minute
+Paper mode evaluates the structural target first. An intervening VWAP can
+rescue an overly distant reversal target only if the revised plan passes all
+entry checks. For an accepted structural plan, a distant objective without a
+fresh momentum break can use a nearer recent high or low, VWAP or session
+open after the fill. The range estimate uses five-minute
 ATR times the square root of remaining five-minute intervals, capped at one
 hour for these optional alternatives. This scale is experimental. The entry
 intent records the original plan and alternatives. After a valid fill the bot

@@ -119,7 +119,7 @@ def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False
         scanner = live_bot.MarketScanner(pool, data, logger)
         scanner.paper = True
         scanner.candidate_limit = min(8, s.max_deep_candidates)
-        scanner.affordable_price = min(buying_power, equity * min(s.max_position_pct, s.max_single_position_pct))
+        scanner.set_paper_budget(s, equity, buying_power)
         clock = broker.get_clock()
         if not clock.is_open:
             raise ValueError("Market closed during discovery. Repeat during regular hours.")
