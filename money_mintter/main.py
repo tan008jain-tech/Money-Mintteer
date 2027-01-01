@@ -16,7 +16,7 @@ from dotenv import load_dotenv
 from money_mintter.config import Settings
 from money_mintter.core import live_bot
 from money_mintter.core.http_timeout import apply_default_timeout
-from money_mintter.core.order_journal import OrderLifecycleJournal, TERMINAL_ORDER_STATUSES
+from money_mintter.core.order_journal import OrderLifecycleJournal
 from money_mintter.core.session_lock import SessionLock
 from money_mintter.core.sip_quote_stream import SIPQuoteStream
 from money_mintter.strategy.ict.acquisition import fetch_ict_market_data
@@ -40,11 +40,8 @@ def reconcile_for_restart(broker) -> None:
     manager = live_bot.LivePortfolioManager(broker, logging.getLogger("paper.reconcile"), order_journal=journal)
     if not manager.reconcile_order_journal():
         raise ValueError("Journal unresolved. Keep the original journal and do not restart.")
-    journal.closed_trade_outcomes(require_reconciled=True)
-    records = journal.owned_order_records()
     filled = [key for key, state in journal.setup_states().items() if state == "filled"]
-    if ((not manager.filled_sweeps and not filled) or journal.owned_position_quantities()
-            or any(r.get("status") not in TERMINAL_ORDER_STATUSES for r in records.values())
+    if ((not manager.filled_sweeps and not filled) or not journal.settled()
             or broker.get_all_positions() != []
             or broker.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN)) != []):
         raise ValueError("Cannot confirm flat account, terminal orders and saved trade history.")

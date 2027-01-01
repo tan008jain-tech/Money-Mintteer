@@ -682,6 +682,16 @@ class OrderLifecycleJournal:
                         status_by_id[order_id] = str(snapshot.get("status") or "unknown").strip().lower()
         return sorted(order_id for order_id in legacy_ids if status_by_id.get(order_id) not in terminal)
 
+    def settled(self) -> bool:
+        """A flat broker snapshot cannot settle missing order or fill evidence."""
+        self.closed_trade_outcomes(require_reconciled=True)
+        return (not self.has_unresolved_entry_intents()
+                and not self.has_unresolved_protection_intents()
+                and not self.unowned_legacy_close_order_ids()
+                and not self.owned_position_quantities()
+                and all(r.get("status") in TERMINAL_ORDER_STATUSES
+                        for r in self.owned_order_records().values()))
+
     def setup_states(self) -> dict[str, str]:
         """Project versioned paper attempts. An ambiguous write remains reserved."""
         attempts = {}

@@ -4848,10 +4848,8 @@ class LiveMarketBot:
                     _sleep_until(target, now_fn, sleep_fn)
 
             remaining = _safe_flatten("eod_flatten")
-            status = "completed" if not remaining and remaining != ["UNKNOWN"] else "flatten_incomplete"
-            if remaining == ["UNKNOWN"]:
-                status = "flatten_incomplete"
-            self._log_session_summary(status, cycles, orders_sent_total, errors)
+            status = "flatten_incomplete" if remaining else "completed"
+            status = self._log_session_summary(status, cycles, orders_sent_total, errors) or status
             return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
 
         except KeyboardInterrupt:
@@ -4873,7 +4871,7 @@ class LiveMarketBot:
             self._log_session_summary(status, cycles, orders_sent_total, errors)
             return {"status": status, "cycles": cycles, "orders_sent": orders_sent_total, "errors": errors, "remaining": remaining}
 
-    def _log_session_summary(self, status: str, cycles: int, orders_sent: int, errors: int) -> None:
+    def _log_session_summary(self, status: str, cycles: int, orders_sent: int, errors: int) -> str:
         quote_stream = getattr(self, "quote_stream", None)
         if quote_stream is not None:
             try:
@@ -4900,6 +4898,8 @@ class LiveMarketBot:
             if report_end >= session_start:
                 try:
                     reconciliation_ok = self.portfolio_manager.reconcile_order_journal()
+                    if reconciliation_ok and status == "completed" and snapshot_verified:
+                        reconciliation_ok = journal.settled()
                     if reconciliation_ok:
                         self._review_profits(report_end)
                 except Exception as exc:
@@ -4962,6 +4962,10 @@ class LiveMarketBot:
                 except Exception as exc:
                     self.logger.warning(f"[Trade P&L] Session fill summary unavailable: {exc}")
 
+        if status == "completed" and journal is not None and not reconciliation_ok:
+            status = "reconciliation_incomplete"
+            self.logger.error("Final journal unresolved. Preserve the journal and reconcile before restart.")
+
         # Compact only after a completed session with a verified flat broker
         # snapshot and successful order/fill reconciliation. The journal performs
         # additional checks for unresolved intents, non-terminal orders and exposure.
@@ -4994,7 +4998,7 @@ class LiveMarketBot:
                 f"cycle_errors={errors}, flatten_errors={flatten_errors}, "
                 f"final_account_snapshot={snapshot_label}, equity=n/a"
             )
-            return
+            return status
 
         equity = self.latest_state.get("equity")
         last_eq = self.portfolio_manager.last_equity
@@ -5018,6 +5022,7 @@ class LiveMarketBot:
             f"cycle_errors={errors}, flatten_errors={flatten_errors}, "
             f"final_account_snapshot={snapshot_label}{change_str}"
         )
+        return status
 
 
 def _sleep_until(target_dt: datetime, now_fn, sleep_fn) -> None:

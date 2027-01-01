@@ -871,3 +871,20 @@ def test_quote_spread_limit_is_configurable_and_validated(monkeypatch):
 
     with pytest.raises(ValueError, match="MAX_QUOTE_SPREAD_PCT"):
         Settings(max_quote_spread_pct=1.01)
+
+
+@pytest.mark.parametrize("resolved", [True, False])
+def test_flat_is_separate_from_settled_journal(resolved, tmp_path):
+    from money_mintter.core.order_journal import OrderLifecycleJournal
+    bot,moment = _session_bot_for_snapshot_test()
+    journal = OrderLifecycleJournal(tmp_path/"journal")
+    if not resolved:
+        journal.append("entry_intent",client_order_id="mm-ict-unknown",symbol="ABC")
+    bot.portfolio_manager.order_journal = journal
+    bot.portfolio_manager.reconcile_order_journal = lambda: True
+    bot.portfolio_manager.reconcile_fee_activities = lambda *a: None
+    bot._review_profits = lambda *a: None
+    result = bot.run_session(now_fn=lambda: moment,sleep_fn=lambda _: None)
+    assert bot.latest_state["final_account_snapshot_verified"]
+    assert result["status"] == ("completed" if resolved else "reconciliation_incomplete")
+    assert bool(journal.read_events()) != resolved
