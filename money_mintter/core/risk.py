@@ -104,7 +104,7 @@ def route_cost(settings, qty, exit_price, spread, *, portions=None):
     """Entry at ask/bid already includes the buy/sell spread."""
     if portions is None:
         portions = (qty,)
-    if qty < 1 or any(n < 1 for n in portions) or sum(portions) != qty:
+    if qty <= 0 or any(n <= 0 for n in portions) or sum(portions) != qty:
         raise ValueError("Inconsistent exit sizes")
     fixed, per_share = settings.commission_per_order_usd, settings.commission_per_share_usd
     fees = sum(max(fixed, n*per_share) for n in (qty, *portions))

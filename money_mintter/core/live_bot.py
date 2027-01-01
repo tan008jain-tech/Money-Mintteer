@@ -19,7 +19,7 @@ from dotenv import load_dotenv
 
 from alpaca.trading.client import TradingClient
 from alpaca.trading.requests import LimitOrderRequest, MarketOrderRequest, TakeProfitRequest, StopLossRequest, GetOrdersRequest, GetAssetsRequest, GetOrderByIdRequest
-from alpaca.trading.enums import OrderSide, OrderType, TimeInForce, QueryOrderStatus, OrderClass, AssetClass, AssetStatus
+from alpaca.trading.enums import OrderSide, OrderType, TimeInForce, QueryOrderStatus, OrderClass, AssetClass, AssetStatus, AccountStatus
 from alpaca.data.historical import StockHistoricalDataClient
 from alpaca.data.requests import StockBarsRequest, StockLatestQuoteRequest
 from alpaca.data.timeframe import TimeFrame, TimeFrameUnit
@@ -36,7 +36,9 @@ from money_mintter.core.order_journal import (
 from money_mintter.core.eligibility import StructuralEligibilityEngine
 from money_mintter.core.suitability import DailyPool, DailySuitabilityEngine
 from money_mintter.core.killswitch import KillSwitch
-from money_mintter.core.risk import RiskEngine
+from money_mintter.core.risk import RiskEngine, Capacity, allocate, route_cost
+from money_mintter.strategy.morning import TradePlan, VERSION, on_grid
+from money_mintter.strategy.structure import tick
 from money_mintter.core.session_lock import SessionLock
 from money_mintter.core.http_timeout import apply_default_timeout
 from money_mintter.core.selector import select_layer4_candidates, Layer4CandidateScore
@@ -2491,9 +2493,50 @@ class LivePortfolioManager:
 
         return orders_sent
 
-    def submit_ict_instructions(
+    def submit_ict_instructions(self, instructions, *args, **kwargs):
+        instructions = tuple(instructions)
+        if any(isinstance(i, TradePlan) for i in instructions) or "morning_capacity" in kwargs:
+            raise ValueError("Use the paper trade-plan route")
+        return self._submit_orders(instructions, *args, **kwargs)
+
+    def submit_morning(self, plan: TradePlan, capacity: Capacity, settings, now):
+        """Only for an explicitly armed, reconciled Alpaca paper supervisor."""
+        client = self.trading_client
+        started = time.monotonic()
+        if (settings.trading_mode != "paper" or not isinstance(plan, TradePlan)
+                or settings.alpaca_base_url.rstrip("/") != "https://paper-api.alpaca.markets"
+                or getattr(client, "_sandbox", False) is not True
+                or str(getattr(client, "_base_url", "")).rstrip("/") != settings.alpaca_base_url.rstrip("/")
+                or settings.alpaca_realtime_feed != "sip" or settings.alpaca_historical_feed != "sip"
+                or settings.alpaca_allow_historical_feed_fallback
+                or self.order_journal is None or not self.order_journal_healthy
+                or self.entry_cutoff is None or self.on_unprotected is None
+                or not on_grid(plan.signal.at) or now.utcoffset() is None
+                or plan.confirmed.utcoffset() is None or plan.side not in (Side.BUY, Side.SELL)
+                or not plan.signal.at < plan.confirmed <= now < plan.signal.expires
+                or plan.signal.key in self.order_journal.setup_states()):
+            return 0
+        account = client.get_account()
+        if (account.status != AccountStatus.ACTIVE or account.account_blocked
+                or account.trading_blocked or account.trade_suspended_by_user
+                or not float(account.equity) >= capacity.equity
+                or not float(account.buying_power) >= capacity.buying_power):
+            return 0
+        inventory = {normalize_symbol(p.symbol) for p in client.get_all_positions()}
+        locked = inventory | self.fetch_open_order_symbols()
+        if locked - capacity.occupied or normalize_symbol(plan.symbol) in locked:
+            return 0
+        clock = client.get_clock()
+        now = max(now + timedelta(seconds=time.monotonic()-started), clock.timestamp)
+        if (not clock.is_open or now >= min(clock.next_close, self.entry_cutoff, plan.signal.expires)
+                or clock.timestamp < plan.confirmed):
+            return 0
+        return self._submit_orders([plan], set(capacity.occupied), capacity.equity, settings,
+                                   execution_time_utc=now, morning_capacity=capacity)
+
+    def _submit_orders(
         self,
-        instructions: Sequence[ICTExecutionInstruction],
+        instructions: Sequence[ICTExecutionInstruction | TradePlan],
         locked_symbols: set[str],
         account_equity: float,
         settings: Settings,
@@ -2504,13 +2547,12 @@ class LivePortfolioManager:
         open_exposure: float = 0.0,
         buying_power: float | None = None,
         execution_time_utc: datetime | None = None,
+        *, morning_capacity: Capacity | None = None,
     ) -> int:
-        """Submit the strongest eligible ICT setup per available portfolio slot.
-
-        Signals within each symbol remain newest-first. Across symbols, higher ICT
-        confluence ranks first, followed by the Layer 4 candidate score.
-        Stable ties retain the scanner's Layer 4 order.
-        """
+        """Single IOC and verified OCO writer. Never apply ICT votes to a trade plan."""
+        morning = morning_capacity is not None
+        if morning and (len(instructions) != 1 or not isinstance(instructions[0], TradePlan)):
+            raise ValueError("One paper allocation at a time")
         orders_sent = 0
         self.last_submit_failures = 0
         batch_start = time.monotonic()
@@ -2706,6 +2748,9 @@ class LivePortfolioManager:
                 self.logger.info(f"Skipping {sym}: diagnostic-only ICT instruction")
                 continue
 
+            if morning:
+                eligible.append(inst)
+                continue
             try:
                 signal_score = float(getattr(inst, "score"))
             except (AttributeError, TypeError, ValueError):
@@ -2769,6 +2814,8 @@ class LivePortfolioManager:
             checked = getattr(instruction, "checked_through", None)
             if checked is not None and now >= checked + timedelta(minutes=1):
                 return False  # A further 1m close must be checked for invalidation.
+            if morning and now >= instruction.signal.expires:
+                return False
             cutoff = self.entry_cutoff
             return (0 <= (now - signal_time).total_seconds() < MAX_ICT_SIGNAL_AGE_SECONDS
                     and (cutoff is None or now < cutoff))
@@ -2779,7 +2826,7 @@ class LivePortfolioManager:
             fronts = {}
             for index, candidate in enumerate(eligible):
                 fronts.setdefault(normalize_symbol(candidate.symbol), index)
-            best = max(fronts.values(), key=lambda i: (
+            best = 0 if morning else max(fronts.values(), key=lambda i: (
                 admission_score(eligible[i]) + opportunity.priority(eligible[i], occupied_symbols),
                 _priority_value(eligible[i], "layer4_score"),
             ))
@@ -2796,6 +2843,13 @@ class LivePortfolioManager:
                 continue
             signal_entry_price = float(inst.entry_price)
             side_val = inst.side
+            if morning:
+                try:
+                    if self.trading_client.get_asset(sym).tradable is not True:
+                        return 0
+                except Exception:
+                    self.logger.warning("Cannot establish current eligibility for %s",sym)
+                    return 0
             if side_val is Side.SELL:
                 try:
                     asset = self.trading_client.get_asset(sym)
@@ -2819,7 +2873,7 @@ class LivePortfolioManager:
 
             # Recalculate geometry and R/R from the side-aware executable quote,
             # using the same two-decimal prices that will be sent to the broker.
-            curr_price = round(executable_price, 2)
+            curr_price = tick(executable_price, inst.signal.sign) if morning else round(executable_price, 2)
             sl_price = float(Decimal(str(inst.stop_price)).quantize(
                 Decimal("0.01"), rounding=ROUND_DOWN if side_val is Side.BUY else ROUND_UP
             ))
@@ -2858,7 +2912,7 @@ class LivePortfolioManager:
             rr = reward / risk_per_share if risk_per_share > 0 else 0.0
             metrics = {}
             alternatives = []
-            if getattr(inst, "context", ()) and risk_per_share > 0:
+            if not morning and getattr(inst, "context", ()) and risk_per_share > 0:
                 remaining = getattr(self, "flatten_at", None) or execution_now.astimezone(ZoneInfo("America/New_York")).replace(
                     hour=16, minute=0, second=0, microsecond=0)
                 minutes = (remaining - execution_now).total_seconds()/60
@@ -2913,7 +2967,7 @@ class LivePortfolioManager:
             )
             notional_cap = min(
                 configured_position_cap_pct * account_equity,
-                free_capital / slots_remaining if slots_remaining > 0 else 0.0,
+                free_capital if morning else free_capital / slots_remaining,
             )
             if curr_price <= 0 or notional_cap < curr_price:
                 self.logger.info(
@@ -2935,7 +2989,10 @@ class LivePortfolioManager:
             acknowledged = False
             client_order_id: str | None = None
             try:
-                if side_val is Side.BUY:
+                if morning:
+                    stop_slippage_buffer = max(curr_price, sl_price) * settings.paper_slippage_bps / 10_000.0
+                    decision_obj = allocate(inst, curr_price, quote_ask-quote_bid, morning_capacity, settings)
+                elif side_val is Side.BUY:
                     stop_slippage_buffer = max(curr_price, sl_price) * settings.paper_slippage_bps / 10_000.0
                     decision_obj = risk_engine.size_long(
                         available_capital=account_equity,
@@ -2983,8 +3040,8 @@ class LivePortfolioManager:
                 expected_exit_slippage_per_share = (
                     max(tp_price, sl_price) * settings.paper_slippage_bps / 10_000.0
                 )
-                expected_round_trip_cost = round_trip_commission + qty * (
-                    expected_exit_spread_per_share + expected_exit_slippage_per_share
+                expected_round_trip_cost = route_cost(
+                    settings, qty, max(tp_price, sl_price), quote_ask - quote_bid
                 )
                 stress_rr = (gross_target_profit-expected_round_trip_cost) / (
                     qty*risk_per_share+expected_round_trip_cost)
@@ -3023,19 +3080,25 @@ class LivePortfolioManager:
                 client_order_id = f"mm-ict-{uuid4().hex}"
                 if self.order_journal is not None:
                     try:
+                        attribution = (dict(strategy=VERSION, plan_version=1,
+                                            setup_id=inst.signal.key, pattern=inst.signal.pattern.value,
+                                            observed_at=inst.signal.at.isoformat(),
+                                            stop_source=inst.invalidation_source, extension=inst.extension)
+                                       if morning else dict(strategy="ict_v106", ict_score=inst.score,
+                                            confirmations=list(getattr(inst, "confirmations", ())),
+                                            sweep_ns=getattr(inst, "sweep_ns", 0),
+                                            zone_type=inst.zone_type, zone_top=inst.zone_top,
+                                            zone_bot=inst.zone_bot))
                         self.order_journal.append(
                             "entry_intent",
                             client_order_id=client_order_id,
                             symbol=sym,
-                            strategy="ict_v106",
+                            **attribution,
                             side=str(side_val.value if hasattr(side_val, "value") else side_val),
                             quantity=qty,
                             signal_timestamp=inst.timestamp.isoformat(),
                             signal_timestamp_ns=inst.timestamp_ns,
-                            sweep_ns=getattr(inst, "sweep_ns", 0),
                             execution_metrics=metrics,
-                            ict_score=inst.score,
-                            confirmations=list(getattr(inst, "confirmations", ())),
                             context=dict(getattr(inst, "context", ())),
                             signal_entry_price=signal_entry_price,
                             executable_reference_price=curr_price,
@@ -3054,10 +3117,7 @@ class LivePortfolioManager:
                             stop_price=sl_price,
                             target_price=tp_price,
                             target_source=getattr(inst, "target_source", ""),
-                            reward_risk=getattr(inst, "reward_risk", 0.0),
-                            zone_type=inst.zone_type,
-                            zone_top=inst.zone_top,
-                            zone_bot=inst.zone_bot,
+                            reward_risk=rr if morning else getattr(inst, "reward_risk", 0.0),
                         )
                     except Exception as journal_exc:
                         self.order_journal_healthy = False
@@ -3099,6 +3159,13 @@ class LivePortfolioManager:
                         journal.append("entry_submission_aborted", client_order_id=client_order_id,
                                        symbol=sym, reason="expired_or_cutoff")
                     continue
+                if morning:
+                    # Never send a stale journaled limit after a slow write.
+                    fresh = self._get_execution_quote(sym, side_val, signal_entry_price, settings)
+                    if not fresh or fresh != execution_quote or not entry_allowed(inst):
+                        journal.append("entry_submission_aborted", client_order_id=client_order_id,
+                                       symbol=sym, reason="quote_changed_or_late")
+                        return 0
                 attempted_symbols.add(norm_sym)
                 submission_attempted = True
                 reserve_slot = False
@@ -3354,10 +3421,8 @@ class LivePortfolioManager:
                         filled_quantity * max(tp_price, sl_price)
                         * settings.paper_slippage_bps / 10_000.0
                     )
-                    actual_round_trip_cost = (
-                        actual_round_trip_commission
-                        + actual_exit_spread_cost
-                        + actual_exit_slippage_cost
+                    actual_round_trip_cost = route_cost(
+                        settings, filled_quantity, max(tp_price, sl_price), quote_ask - quote_bid
                     )
                     actual_gross_reward = filled_quantity * reward_per_share if geometry_valid else 0.0
                     cost_gate_passed = (
@@ -3367,7 +3432,9 @@ class LivePortfolioManager:
                     )
 
                     invalid_fill_reason = None
-                    if not fill_within_limit:
+                    if morning and not filled_quantity.is_integer():
+                        invalid_fill_reason = "Unexpected fractional IOC fill"
+                    elif not fill_within_limit:
                         invalid_fill_reason = (
                             f"average fill {fill_average_price:.4f} exceeded the marketable limit "
                             f"{entry_limit_price:.2f}"
@@ -3631,6 +3698,9 @@ class LivePortfolioManager:
                         processed_signals.add((norm_sym, bar_time))
 
             except Exception as ord_err:
+                if morning and client_order_id and not submission_attempted:
+                    journal.append("entry_submission_aborted", client_order_id=client_order_id,
+                                   symbol=sym, reason="pre_submit_exception")
                 self.last_submit_failures += 1
                 self.logger.error(f"Failed to submit bracket order for {sym}: {ord_err}")
                 if not acknowledged and is_broker_rejection(ord_err):

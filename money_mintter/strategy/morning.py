@@ -66,6 +66,38 @@ class TradePlan:
     invalidation_source: str
     extension: float | None = None
 
+    @property
+    def symbol(self):
+        return self.signal.symbol
+
+    @property
+    def side(self):
+        return self.signal.side
+
+    @property
+    def entry_price(self):
+        return self.entry
+
+    @property
+    def stop_price(self):
+        return self.stop
+
+    @property
+    def target_price(self):
+        return self.target
+
+    @property
+    def timestamp(self):
+        return self.confirmed
+
+    @property
+    def timestamp_ns(self):
+        return int(self.confirmed.timestamp()) * 1_000_000_000
+
+    @property
+    def checked_through(self):
+        return self.confirmed
+
 
 @dataclass(frozen=True, slots=True)
 class ProtectedPosition:
