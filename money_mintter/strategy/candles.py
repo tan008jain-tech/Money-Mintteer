@@ -16,6 +16,8 @@ class Candle:
     low: float
     close: float
     volume: float
+    vwap: float | None = None
+    trade_count: int | None = None
 
     def __post_init__(self) -> None:
         prices = (self.open, self.high, self.low, self.close)
