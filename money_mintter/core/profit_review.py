@@ -4,6 +4,10 @@ The monitor has market-data access only. It cannot cancel broker protection or
 sell the same shares twice. A trigger records a decision, never a pretend fill.
 """
 from datetime import datetime, timedelta
+from statistics import median
+
+from money_mintter.core.risk import route_cost
+from money_mintter.strategy.structure import tick
 from math import isfinite
 
 from alpaca.data.enums import DataFeed
@@ -19,7 +23,7 @@ def minute(t):
 
 
 def exposure_windows(events, now):
-    """Use broker timestamps. Only analyze the interval with the full filled size."""
+    """Use broker timestamps. Keep partial positions open until the final distinct fill."""
     exits = {}
     confirmed = {}
     stops = {}
@@ -37,22 +41,36 @@ def exposure_windows(events, now):
             if matching:
                 exits[event["order_id"]] = matching[-1]
 
-    first_exit = {}
+    fills = {}
     for event in events:
-        if event["event_type"] == "fill" and event["order_id"] in exits:
+        if event["event_type"] != "fill" or event.get("order_id") not in exits:
+            continue
+        if not event.get("transaction_time") or not event.get("fill_id"):
+            continue
+        when = datetime.fromisoformat(event["transaction_time"])
+        if when <= now:
             key = exits[event["order_id"]]
-            if not event.get("transaction_time"):
-                continue
-            when = datetime.fromisoformat(event["transaction_time"])
-            if when <= now:
-                first_exit[key] = min(when, first_exit.get(key, when))
+            qty = float(event["qty"])
+            if not isfinite(qty) or qty <= 0:
+                raise ValueError("Invalid exit quantity")
+            item = (key, when, qty)
+            if fills.setdefault(event["fill_id"], item) != item:
+                raise ValueError("Conflicting exit fill")
+    closed = {}
+    remaining = {k: float(o["filled_qty"]) for k, o in confirmed.items()}
+    for key, when, qty in sorted(fills.values(), key=lambda x:x[1]):
+        remaining[key] -= qty
+        if remaining[key] < -1e-8:
+            raise ValueError("Exits exceed entry")
+        if remaining[key] <= 1e-8:
+            closed[key] = when
     for key, order in confirmed.items():
         if not order.get("filled_at") or key not in stops:
             continue
         filled = datetime.fromisoformat(order["filled_at"])
         if filled > now or filled.astimezone(NY).date() != now.astimezone(NY).date():
             continue
-        yield key, order, stops[key], minute(filled)+MINUTE, minute(first_exit.get(key, now)), key in first_exit
+        yield key, order, stops[key], minute(filled)+MINUTE, minute(closed.get(key, now)), key in closed
 
 
 def cost_floor(intent, order):
@@ -152,3 +170,128 @@ class ProfitReview:
                         sym, order["filled_at"], end.isoformat(), closed, result)
             if closed:
                 self.finished.add(key)
+
+
+def split_sizes(plan, qty, entry, spread, settings, risk_budget):
+    """Model only. A second OCO is never authorized by this calculation."""
+    if (type(qty) is not int or qty < 1 or not all(isfinite(x) and x > 0
+            for x in (entry, spread, risk_budget))):
+        raise ValueError("Need a confirmed whole quantity and valid cost inputs")
+    if qty == 1:
+        return (qty,), "single_share"
+    if not plan.extension or plan.signal.sign*(plan.extension-plan.target) <= 0:
+        return (qty,), "no_extension"
+    first = max(1, (3*qty+5)//10)
+    parts = (first, qty-first)
+    worst = max(plan.stop, plan.target, plan.extension)
+    cost = route_cost(settings, qty, worst, spread, portions=parts)
+    if (abs(entry-plan.stop)*qty + cost > risk_budget
+            or plan.signal.sign*(plan.target-entry)*qty < cost*settings.min_gross_to_cost_multiple):
+        return (qty,), "split_cost_or_risk"
+    return parts, "comparison_only"
+
+
+def compare_exits(plan, bars, qty, entry, spread, settings, risk_budget, start, end):
+    """Compare bar touches for a fixed interval [start,end). No implied broker fills.
+
+    A confirmed pivot can tighten a stop from the next minute only. Unknown
+    intrabar ordering produces separate adverse-first and favorable-first paths.
+    """
+    d = plan.signal.sign
+    if (end <= start or start < plan.confirmed or start != minute(start) or end != minute(end)
+            or d*(entry-plan.stop) <= 0 or d*(plan.target-entry) <= 0):
+        raise ValueError("Invalid comparison window or geometry")
+    path = [b for b in bars if start <= b.timestamp < end]
+    if len(path) != (end-start)//MINUTE or any(
+            b.timestamp != start+i*MINUTE or b.symbol != plan.symbol
+            or not isfinite(b.volume) or b.volume <= 0 for i,b in enumerate(path)):
+        return {"first":"unknown", "reason":"incomplete_path"}
+    parts, reason = split_sizes(plan, qty, entry, spread, settings, risk_budget)
+    split = len(parts) == 2
+    upper = [d*(b.high if d > 0 else b.low) for b in path]
+    lower = [d*(b.low if d > 0 else b.high) for b in path]
+    t1, stop = d*plan.target, d*plan.stop
+
+    def net(exits):
+        sizes = tuple(n for n,_ in exits)
+        cost = route_cost(settings, qty, max(p for _,p in exits), spread, portions=sizes)
+        return round(sum(n*d*(p-entry) for n,p in exits)-cost, 6)
+
+    def walk(trail, favorable):
+        pieces = []
+        active = stop
+        pivots, moves = [], []
+        left = qty
+        first = "neither"
+        threshold = t1
+        for i,b in enumerate(path):
+            hit, broken = upper[i] >= threshold, lower[i] <= active
+            if not pieces and (hit or broken):
+                first = "ambiguous" if hit and broken else ("target" if hit else "stop")
+                if d*b.open <= active:
+                    first = "stop"
+                elif d*b.open >= threshold:
+                    first = "target"
+            # A gap through a stop is priced adversely at the open.
+            if broken and (not hit or d*b.open <= active or
+                           (not favorable and d*b.open < threshold)):
+                sizes = (left,) if pieces else parts
+                pieces.extend((n,d*min(active,d*b.open)) for n in sizes)
+                break
+            if hit:
+                if pieces:
+                    pieces.append((left, plan.extension))
+                    break
+                pieces.append((parts[0], plan.target))
+                left -= parts[0]
+                if not left:
+                    break
+                threshold = d*plan.extension
+                if upper[i] >= threshold:
+                    pieces.append((left, plan.extension))
+                    break
+                if broken:
+                    pieces.append((left, d*min(active,d*b.open)))
+                    break
+            if not trail or not split:
+                continue
+            pivots = [(v,j) for v,j in pivots if lower[i] > v]
+            if i >= 2 and lower[i-2] > lower[i-1] < lower[i]:
+                pivots.append((lower[i-1],i-1))
+            if not pieces or not pivots or i+1 == len(path):
+                continue
+            clearance = max(.01, spread, .1*median(x.range for x in path[max(0,i-14):i+1]))
+            floor = d*entry + route_cost(settings, left, max(entry,plan.extension),spread)/left
+            for v,j in sorted(pivots, reverse=True):
+                new = d*tick(d*(v-clearance), -d)
+                if max(floor,active) < new < min(t1,d*b.close):
+                    moves.append(dict(stop=d*new, pivot=path[j].timestamp.isoformat(),
+                                      confirmed=(path[j+1].timestamp+MINUTE).isoformat(),
+                                      effective=(b.timestamp+MINUTE).isoformat(), clearance=clearance))
+                    active = new
+                    break
+        else:
+            pieces.append((left, path[-1].close))
+        return dict(first=first, net=net(pieces), moves=moves, prices=pieces)
+
+    # The full exit shares the same first-hit ordering, even on ambiguous bars.
+    result = dict(parts=parts, split_reason=reason, first_fraction=parts[0]/qty,
+                  timed_net=net([(qty,path[-1].close)]),
+                  mfe=max(0,max(upper)-d*entry), mae=max(0,d*entry-min(lower)))
+    for label, favorable in (("adverse_first",False),("favorable_first",True)):
+        fixed, structural = walk(False,favorable), walk(True,favorable)
+        if split:
+            result[label] = dict(unchanged=fixed, structural=structural)
+            for move in structural["moves"]:
+                index = (datetime.fromisoformat(move["effective"])-start)//MINUTE
+                breach = next((i for i in range(index,len(path)) if lower[i] <= d*move["stop"]),None)
+                if breach is not None:
+                    move.update(breach=path[breach].timestamp.isoformat(),
+                                exceeded_again=any(h>t1 for h in upper[breach+1:]),
+                                t2_again=any(h>=d*plan.extension for h in upper[breach+1:]),
+                                invalidated_later=any(l<=stop for l in lower[breach+1:]))
+        else:
+            result[label] = {}
+        result[label]["full_net"] = net([(qty,fixed["prices"][0][1])])
+        result["first"] = fixed["first"]
+    return result
