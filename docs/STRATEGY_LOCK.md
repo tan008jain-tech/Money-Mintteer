@@ -2,7 +2,7 @@
 
 Status: LOCKED RESEARCH CONTRACT
 Strategy family: Liquidity-driven short-duration intraday trading
-Current implementation must conform to this document.
+Scope is limited to the legacy liquidity reversal component. The Alpaca session and morning study are documented in [Architecture](ARCHITECTURE.md).
 
 ## 1. Purpose
 

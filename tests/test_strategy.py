@@ -221,7 +221,7 @@ def test_wrong_entry_timeframe_is_rejected():
     assert "entry_timeframe" in result.vetoes
 
 
-def test_confirmation_window_skips_failed_initial_breach():
+def test_confirmation_window_skips_failed_initial_breach(monkeypatch):
     from money_mintter.strategy.liquidity_reversal import LiquidityZone
     config = StrategyConfig(
         entry_timeframe=Timeframe.FIVE_MIN,
@@ -258,14 +258,11 @@ def test_confirmation_window_skips_failed_initial_breach():
     )
 
     import money_mintter.strategy.liquidity_reversal as lr
-    original_zones = lr._liquidity_zones
-    try:
-        lr._liquidity_zones = lambda *args, **kwargs: (LiquidityZone(95.0, ("1H",), 2.0), LiquidityZone(105.0, ("1H",), 2.0))
-        result = strategy.analyze(snapshot)
+    zones = (LiquidityZone(95.0, ("1H",), 2.0), LiquidityZone(105.0, ("1H",), 2.0))
+    monkeypatch.setattr(lr, "_liquidity_zones", lambda *args, **kwargs: zones)
+    for result in (strategy.analyze(snapshot), strategy.analyze_side(snapshot, Side.BUY)):
         assert result.passed
         assert result.trigger_index == 43
-    finally:
-        lr._liquidity_zones = original_zones
 
 
 def test_spread_friction_vetoes_small_targets():

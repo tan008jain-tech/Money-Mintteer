@@ -40,3 +40,9 @@ Acceptance sequence:
 6. Observe an exit, reconcile fills/fees/order journal, and confirm the account returns flat with no orphaned orders.
 
 A passing CI suite, a generated signal, or a broker acknowledgement alone does not satisfy this acceptance test.
+
+## Morning rebuild
+
+The morning evaluator is available for historical SIP observation. The order writer is still the existing session. The supervisor reports `reconciliation_incomplete` if final journal resolution fails after a verified flat snapshot. Preserve the journal, inspect positions and orders and reconcile before a restart.
+
+Open evidence includes point-in-time SIP delivery, actual paper quote and fill timing, replacement continuity, two independently protected portions and recovery after one portion fills. A historical reconstruction cannot satisfy these checks. Do not activate automatic partial exits based on this report.

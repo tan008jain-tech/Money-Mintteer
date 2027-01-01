@@ -1,6 +1,6 @@
 # Money Mintter
 
-Money Mintter is an event-driven US-equities market-scanning and Alpaca trading system with explicit **paper** and **live** account modes. The current production path uses the ICT V106 strategy integration, a layered universe-selection pipeline, whole-share IOC entries followed by verified OCO exits, and session-level reconciliation.
+Money Mintter is an event-driven US-equities market-scanning and Alpaca trading system with explicit **paper** and **live** account modes. The read-only morning study is available through `--observe`. The current production path uses the ICT V106 strategy integration, a layered universe-selection pipeline, whole-share IOC entries followed by verified OCO exits, and session-level reconciliation.
 
 The default Git branch is **`ict-rebuild`**. A normal clone therefore checks out the current working line:
 
@@ -257,6 +257,20 @@ python -m money_mintter.main --scan
 
 The paper-only launcher checks the account, inventory, clock, SPY history and a fresh streaming SIP quote. It then performs one production discovery and scanner pass. It can refresh local caches. It cannot submit or cancel orders in this mode. Use `--check` for just the connection checks. Exit code 3 means the check was incomplete, for example because markets were closed. A successful scan can return zero signals. It does not confirm fills or order protection.
 
+#### Study the morning without placing orders
+
+In Windows PowerShell, open the Money-Mintteer repository folder and use the Python environment where you installed the package. After the current session has finished and the dedicated paper account is flat, run the following command.
+
+~~~powershell
+python -m money_mintter.main --observe
+~~~
+
+This is a one-time review of the most recent US session that has opened. It also works after the close and on exchange holidays. The latest complete study normally becomes available at 13:00 New York time. Check the printed US date. Before 10:00 during a session, the first decision is still pending. The first monthly SIP download may take several minutes. Leave the existing scheduler and paper credentials alone. The command uses the local session lock and requires a flat account.
+
+Find the new `morning-*.json` in the log directory (default `logs`). Each run gets a separate filename. Compare only one complete run per date. Data failures can leave a diagnostic with an incomplete status. The report uses historical SIP bars, current asset eligibility and a modeled two-cent spread. Timed direction, target touches and hypothetical exit values answer different questions. A bar touch does not prove a fill. Missing paths and ambiguous touches appear separately. See [the comparison protocol](docs/ARCHITECTURE.md#morning-study).
+
+#### Start the existing ICT paper session
+
 To start one actual trading session on the dedicated paper account, run this separately.
 
 ~~~powershell
@@ -277,7 +291,7 @@ Keep the original log directory and journal. Stop any other instance and confirm
 python -m money_mintter.main --reconcile
 ~~~
 
-This takes the session lock, performs the paper and SIP checks, and can append verified events to the local journal. It cannot submit, cancel or close orders. It requires an existing journal with a filled sweep. Confirm that the printed latest sweep matches the expected session. If the check fails, preserve the journal and investigate before restarting. After a pass, start one `--session`. Previously filled sweeps remain excluded. A different setup in the same symbol can still qualify.
+This takes the session lock, performs the paper and SIP checks, and can append verified events to the local journal. It cannot submit, cancel or close orders. It requires an existing journal with a recognized filled sweep or morning entry. Confirm that the saved history matches the expected session. A flat account with unresolved journal evidence returns a nonzero session exit code. If the check fails, preserve the journal and investigate before restarting. After a pass, start one `--session`. Previously filled sweeps remain excluded. A different setup in the same symbol can still qualify.
 
 An Alpaca stop may be `held` while waiting for its trigger. The bot checks the linked stop and take-profit together using a nested broker lookup. Two canceled, unfilled legs never prove an exit. To settle an ambiguous protection request after emergency cleanup, the bot requires matching broker order identities, owned entry and exit fills, a flat account and no open orders.
 

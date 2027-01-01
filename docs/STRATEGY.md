@@ -1,8 +1,10 @@
-# Money Mintter Strategy
+# Strategy boundaries
 
-Current implementation: lsr.mtf.v3
+The Alpaca session uses ICT V106. The morning study evaluates pullback continuation and first extreme reversals with order writes disabled. [Architecture](ARCHITECTURE.md) describes both routes.
 
-The authoritative strategy definition is \`docs/STRATEGY_LOCK.md\`. This file summarizes the implementation shape only.
+## Older liquidity reversal component
+
+The remainder describes the separate `lsr.mtf.v3` component. Its [research contract](STRATEGY_LOCK.md) applies only to that component.
 
 ## Runtime hierarchy
 
