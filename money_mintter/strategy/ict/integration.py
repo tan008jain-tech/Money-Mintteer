@@ -9,6 +9,7 @@ from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
 from money_mintter.domain import Side
+from money_mintter.strategy.structure import MIN_LIQUIDITY_TARGET_REWARD_RISK, clears_reward_floor
 from money_mintter.strategy.candles import Candle
 from money_mintter.strategy.ict.adapter import (
     adapt_market_data, dt_to_ns,
@@ -53,20 +54,6 @@ _ICT_LOCK = threading.RLock()
 
 # Production ICT close-entry instructions expire five minutes after confirmation.
 MAX_ICT_SIGNAL_AGE_SECONDS = 300.0
-MIN_LIQUIDITY_TARGET_REWARD_RISK = 1.10
-
-
-def clears_reward_floor(entry, stop, target, minimum=MIN_LIQUIDITY_TARGET_REWARD_RISK,
-                        min_target_pct=0.0) -> bool:
-    """Compare price distances without binary rounding at a policy boundary."""
-    prices = [Decimal(str(x)) for x in (entry, stop, target, minimum, min_target_pct)]
-    if any(not x.is_finite() for x in prices):
-        return False
-    entry, stop, target, floor, pct = prices
-    reward = abs(target - entry)
-    return (min(entry, stop, target) > 0 and (stop < entry < target or target < entry < stop)
-            and reward >= abs(entry - stop) * max(Decimal("1.10"), floor)
-            and 100 * reward >= entry * pct)
 
 
 def select_opposing_liquidity_target(
