@@ -1,4 +1,4 @@
-"""Price levels shared by the historical ICT reader and the paper study."""
+"""Known price levels, fresh confirmation and invalidation for morning paper trades."""
 from datetime import timedelta
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from math import isfinite

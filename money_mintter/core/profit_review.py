@@ -13,7 +13,7 @@ from math import isfinite
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockBarsRequest
 from alpaca.data.timeframe import TimeFrame
-from money_mintter.core.opportunity import NY
+from money_mintter.strategy.morning import NY
 
 MINUTE = timedelta(minutes=1)
 
@@ -173,7 +173,7 @@ class ProfitReview:
 
 
 def split_sizes(plan, qty, entry, spread, settings, risk_budget):
-    """Model only. A second OCO is never authorized by this calculation."""
+    """Allocate the actual fill subject to the extra exit cost and risk budget."""
     if (type(qty) is not int or qty < 1 or not all(isfinite(x) and x > 0
             for x in (entry, spread, risk_budget))):
         raise ValueError("Need a confirmed whole quantity and valid cost inputs")
@@ -188,7 +188,7 @@ def split_sizes(plan, qty, entry, spread, settings, risk_budget):
     if (abs(entry-plan.stop)*qty + cost > risk_budget
             or plan.signal.sign*(plan.target-entry)*qty < cost*settings.min_gross_to_cost_multiple):
         return (qty,), "split_cost_or_risk"
-    return parts, "comparison_only"
+    return parts, "structural_split"
 
 
 def compare_exits(plan, bars, qty, entry, spread, settings, risk_budget, start, end):
@@ -295,3 +295,26 @@ def compare_exits(plan, bars, qty, entry, spread, settings, risk_budget, start, 
         result[label]["full_net"] = net([(qty,fixed["prices"][0][1])])
         result["first"] = fixed["first"]
     return result
+
+
+def structural_stop(path, d, entry, first, extension, active, qty, bid, ask, settings):
+    """Use only still-defended completed pivots. Never loosen or cross T1."""
+    if (len(path)<3 or d not in (-1,1) or not 0<bid<ask or qty<=0
+            or not d*entry<d*first<d*extension):
+        return None
+    levels = [b.low if d>0 else -b.high for b in path]
+    clearance = max(.01,ask-bid,.1*median(b.range for b in path[-15:]))
+    floor = d*entry + route_cost(settings,qty,max(entry,extension),ask-bid)/qty
+    ceiling = min(d*first,d*path[-1].close,d*(bid if d>0 else ask))
+    defended = levels[-1]
+    best = None
+    for i in range(len(path)-2,0,-1):
+        level = levels[i]
+        if level<min(defended,levels[i-1]):
+            candidate = tick(d*(level-clearance),-d)
+            if max(floor,d*active)<d*candidate<ceiling and (not best or d*candidate>d*best["stop_price"]):
+                best = dict(stop_price=candidate,pivot=path[i].timestamp.isoformat(),
+                            confirmed=(path[i+1].timestamp+MINUTE).isoformat(),
+                            as_of=(path[-1].timestamp+MINUTE).isoformat(),clearance=clearance)
+        defended = min(defended,level)
+    return best

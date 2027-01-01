@@ -12,7 +12,7 @@ from money_mintter.core.order_journal import OrderLifecycleJournal
 from money_mintter.core.risk import Capacity
 from money_mintter.domain import Side
 from money_mintter.strategy.morning import Pattern, Signal, TradePlan
-from test_ict_production_integration import FakeExecutionTradingClient, FakeQuoteClient
+from test_execution_contract import FakeExecutionTradingClient, FakeQuoteClient
 
 NOW = datetime(2026, 12, 1, 15, 1, 5, tzinfo=timezone.utc)
 CAP = Capacity(2500, 5000, 0, 0, frozenset())
@@ -23,7 +23,13 @@ def fixture(tmp_path, d=1, **kwargs):
     client = FakeExecutionTradingClient(**kwargs)
     client._sandbox = True
     client._base_url = settings.alpaca_base_url
-    client.get_all_positions = lambda: []
+    def positions():
+        entry = client.orders.get("entry-order-1")
+        shares = float(entry.filled_qty) if entry else 0
+        shares -= sum(float(o.filled_qty or 0) for o in client.orders.values()
+                      if o.order_class=="oco")
+        return [SimpleNamespace(symbol="ABC",qty=d*shares)] if shares else []
+    client.get_all_positions = positions
     client.get_orders = lambda req: []
     client.get_clock = lambda: SimpleNamespace(timestamp=NOW, is_open=True,
                                                 next_close=NOW+timedelta(hours=5))
@@ -47,8 +53,10 @@ def fixture(tmp_path, d=1, **kwargs):
 def test_protect_actual_and_reserve_through_restart(tmp_path,d,qty):
     pm,b,alarms,args = fixture(tmp_path,d,filled_qty=qty, entry_status="canceled" if qty else "filled")
     assert pm.submit_morning(*args) == 1
-    assert not alarms and b.entry_count == b.oco_count == 1
-    assert float(b.requests[-1].qty) == float(qty or b.requests[0].qty)
+    size = float(qty or b.requests[0].qty)
+    assert not alarms and b.entry_count == 1
+    assert b.oco_count == (1 if size==1 else 2)
+    assert sum(float(o.qty) for o in b.requests[1:]) == size
     assert b.requests[-1].side != b.requests[0].side
     restored,other,_,args = fixture(tmp_path,d)
     assert restored.submit_morning(*args) == 0 and not other.requests
@@ -94,5 +102,50 @@ def test_no_retry_or_cross_mode(tmp_path,fault):
         assert states[args[0].signal.key] == ("reserved" if fault == "unknown" else "empty")
         restored,other,_,args = fixture(tmp_path,-1)
         assert restored.submit_morning(*args) == 0 and not other.requests
-    with pytest.raises(ValueError):
-        pm.submit_ict_instructions([args[0]])
+    assert not hasattr(pm,"submit_ict_instructions")
+
+
+@pytest.mark.parametrize("fault", ["second_rejected","wrong_id","bad_group_id","bad_child_side",
+                                    "bad_child_qty","bad_child_stop","bad_parent_target",
+                                    "bad_child_role","bad_child_type","bad_parent_role",
+                                    "missing_ack","late_ack","journal","duplicate_group","instant_fill"])
+def test_independent_groups_failure_and_fill_races(tmp_path, fault):
+    pm,b,alarms,args = fixture(tmp_path)
+    submit = b.submit_order
+    def send(request):
+        if len(b.requests)==2:
+            if fault=="second_rejected":
+                b.protection_mode="reject"
+            if fault.startswith("bad_"):
+                b.protection_mode=fault
+        order = submit(request)
+        if len(b.requests)==1 and fault=="wrong_id":
+            order.client_order_id="wrong"
+        if len(b.requests)==3:
+            if fault=="duplicate_group":
+                order.group_id=order.legs[0].group_id="oco-group-1"
+            if fault=="instant_fill":
+                order.status,order.filled_qty,order.legs[0].status="filled",order.qty,"canceled"
+            if fault in ("missing_ack","late_ack"):
+                raise TimeoutError()
+        return order
+    b.submit_order=send
+    if fault=="late_ack":
+        b.get_order_by_client_id=lambda cid:b.orders["oco-order-2"]
+    if fault=="journal":
+        pm.order_journal.append=lambda *a,**kw: (_ for _ in ()).throw(OSError())
+    ok = fault in ("late_ack","instant_fill")
+    assert pm.submit_morning(*args)==int(ok)
+    assert bool(alarms)==(not ok and fault!="journal")
+    assert not b.cancelled and not b.emergency_count
+    assert len(b.requests)==(0 if fault=="journal" else 1 if fault=="wrong_id" else 3)
+    if ok:
+        assert not pm.order_journal.has_unresolved_protection_intents()
+        assert len(pm.order_journal.owned_order_records())==5
+
+
+def test_sdk_paper_client_matches_execution_guard():
+    from money_mintter.core.live_bot import _create_trading_client
+    client = _create_trading_client(Settings(),"test","test")
+    assert client._sandbox is True
+    assert str(client._base_url).rstrip("/")=="https://paper-api.alpaca.markets"

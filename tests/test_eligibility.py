@@ -1,15 +1,11 @@
 from __future__ import annotations
 
 import logging
-import tempfile
 import os
-import json
-from datetime import datetime, timezone, timedelta
-import pytest
+from datetime import datetime, timezone
 
 from alpaca.trading.enums import AssetStatus, AssetClass
 from money_mintter.core.eligibility import StructuralEligibilityEngine
-from money_mintter.core.live_bot import discover_universe, LiveMarketBot, ConnectivityError
 
 
 class MockAsset:
@@ -144,130 +140,3 @@ def test_atomic_cache_replacement(tmp_path):
     loaded_syms, loaded_meta, loaded_time = engine.load_persisted_cache()
     assert loaded_syms == symbols
     assert loaded_time is not None
-
-
-def test_cache_first_startup_and_timestamp_preservation(monkeypatch, tmp_path):
-    logger = logging.getLogger("test_elig")
-    cache_dir = str(tmp_path)
-    engine = StructuralEligibilityEngine(cache_dir=cache_dir)
-    monkeypatch.setenv("MM_CACHE_DIR", cache_dir)
-    monkeypatch.setenv("MONEY_MINTTER_TEMP_DIR", cache_dir)
-    monkeypatch.setenv("MIN_UNIVERSE_HEALTH", "1")
-    monkeypatch.setenv("ALPACA_HISTORICAL_FEED", "sip")
-    monkeypatch.setenv("ALPACA_REALTIME_FEED", "sip")
-    monkeypatch.setenv("ALPACA_ALLOW_HISTORICAL_FEED_FALLBACK", "false")
-
-    fresh_time = datetime.now(timezone.utc) - timedelta(hours=2)
-    valid_metadata = {
-        symbol: {
-            "symbol": symbol,
-            "name": f"{symbol} Common Stock",
-            "exchange": "NASDAQ",
-            "shortable": True,
-            "fractionable": True,
-            "marginable": True,
-            "asset_class": "us_equity",
-            "status": "active",
-            "tradable": True,
-        }
-        for symbol in ("AAPL", "MSFT")
-    }
-    engine.save_persisted_cache(["AAPL", "MSFT"], valid_metadata, fresh_time)
-
-    from money_mintter.core.suitability import DailySuitabilityEngine, SuitabilityResult
-    l2_engine = DailySuitabilityEngine(cache_dir=cache_dir, historical_feed="sip")
-    l2_engine.save_persisted_pool(SuitabilityResult(
-        pool=["AAPL", "MSFT"],
-        quarantined=[],
-        metrics={},
-        exclusion_counts={},
-        requested_feed="SIP",
-        actual_feed="SIP",
-        data_source="SIP",
-        generated_at=fresh_time.isoformat(),
-        stale=False,
-        cached=True,
-        config_signature=l2_engine._compute_config_signature(),
-        universe_signature=l2_engine._compute_universe_signature(["AAPL", "MSFT"]),
-    ))
-
-    from unittest.mock import MagicMock
-    trading_client = MagicMock()
-    trading_client.get_all_assets.side_effect = RuntimeError("API unavailable")
-    monkeypatch.setattr("money_mintter.core.live_bot.TradingClient", lambda *args, **kwargs: trading_client)
-    monkeypatch.setattr(
-        "money_mintter.core.live_bot.StockHistoricalDataClient",
-        lambda *args, **kwargs: MagicMock(),
-    )
-    monkeypatch.setattr("money_mintter.core.live_bot.apply_default_timeout", lambda *args, **kwargs: None)
-    discovery_calls = []
-
-    def mock_discover(client, logger, api_key=""):
-        assert client is trading_client
-        discovery_calls.append(True)
-        return ["AAPL", "MSFT"]
-
-    monkeypatch.setattr("money_mintter.core.live_bot.discover_universe", mock_discover)
-
-    bot = LiveMarketBot()
-    assert discovery_calls == [True]
-    assert bot.global_universe == ["AAPL", "MSFT"]
-    assert bot._universe_last_fetched == fresh_time
-
-    stale_time = datetime.now(timezone.utc) - timedelta(hours=30)
-    engine.save_persisted_cache(["AAPL", "MSFT"], {"AAPL": {}, "MSFT": {}}, stale_time)
-    l2_engine.save_persisted_pool(SuitabilityResult(
-        pool=["AAPL", "MSFT"],
-        quarantined=[],
-        metrics={},
-        exclusion_counts={},
-        requested_feed="SIP",
-        actual_feed="SIP",
-        data_source="SIP",
-        generated_at=stale_time.isoformat(),
-        stale=True,
-        cached=True,
-        config_signature=l2_engine._compute_config_signature(),
-        universe_signature=l2_engine._compute_universe_signature(["AAPL", "MSFT"]),
-    ))
-
-    monkeypatch.setattr(
-        "money_mintter.core.live_bot.discover_universe",
-        lambda client, logger, api_key: (_ for _ in ()).throw(RuntimeError("API down")),
-    )
-    bot2 = LiveMarketBot()
-    assert bot2._cached_universe == []
-    assert bot2.global_universe == []
-    assert bot2._universe_last_fetched is None
-
-
-def test_refresh_cooldown_prevents_repeated_api_retries(monkeypatch, tmp_path):
-    logger = logging.getLogger("test_elig")
-    cache_dir = str(tmp_path)
-    engine = StructuralEligibilityEngine(cache_dir=cache_dir)
-    monkeypatch.setenv("MM_CACHE_DIR", cache_dir)
-
-    stale_time = datetime.now(timezone.utc) - timedelta(hours=30)
-    engine.save_persisted_cache(["AAPL", "MSFT"], {"AAPL": {}, "MSFT": {}}, stale_time)
-
-    call_count = 0
-    def mock_discover(client, logger, api_key=""):
-        nonlocal call_count
-        call_count += 1
-        raise RuntimeError("API failure")
-
-    monkeypatch.setattr("money_mintter.core.live_bot.discover_universe", mock_discover)
-
-    bot = LiveMarketBot()
-    bot._cached_universe = ["AAPL", "MSFT"]
-    bot._universe_last_fetched = stale_time
-
-    now = datetime.now(timezone.utc)
-    univ1 = bot._get_or_refresh_universe(now)
-    assert univ1 == []
-    assert call_count == 1
-
-    now_soon = now + timedelta(minutes=10)
-    univ2 = bot._get_or_refresh_universe(now_soon)
-    assert univ2 == []
-    assert call_count == 1

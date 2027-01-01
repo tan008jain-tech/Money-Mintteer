@@ -27,7 +27,7 @@ TRADE_ACTIVITY_SIDE_SIGNS = {
     "sell_short_exempt": Decimal("-1"),
     "cross_short": Decimal("-1"),
 }
-MONEY_MINTTER_CLIENT_ORDER_PREFIX = "mm-ict-"
+MONEY_MINTTER_CLIENT_ORDER_PREFIX = ("mm-morning-", "mm-ict-")  # Includes pre-migration records.
 PROTECTION_RESOLUTIONS = {
     "protective_order_submitted", "protective_order_rejected",
     "protective_order_closed_by_emergency",
@@ -413,11 +413,11 @@ class OrderLifecycleJournal:
 
     def owned_order_records(
         self,
-        client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
+        client_order_prefix: str | tuple[str, ...] = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
     ) -> dict[str, dict[str, Any]]:
         """Return broker orders proven to belong to Money Mintter.
 
-        Legacy entries are DAY brackets. Current ICT entries are IOC limit orders;
+        Legacy entries are DAY brackets. Current morning entries are IOC limit orders;
         their protective OCO child legs are DAY orders. OCO grouping parents are
         intentionally excluded from position inventory.
         """
@@ -729,7 +729,7 @@ class OrderLifecycleJournal:
 
     def has_unresolved_entry_intents(
         self,
-        client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
+        client_order_prefix: str | tuple[str, ...] = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
     ) -> bool:
         """Return True while an MM entry intent lacks a terminal broker outcome."""
         intents: set[str] = set()
@@ -757,7 +757,7 @@ class OrderLifecycleJournal:
 
     def has_unresolved_protection_intents(
         self,
-        client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
+        client_order_prefix: str | tuple[str, ...] = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
     ) -> bool:
         """Return True while an accepted entry has unresolved OCO protection."""
         intents: set[str] = set()
@@ -778,7 +778,7 @@ class OrderLifecycleJournal:
 
     def owned_position_quantities(
         self,
-        client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
+        client_order_prefix: str | tuple[str, ...] = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
     ) -> dict[str, Decimal]:
         """Return signed net filled quantities for MM-owned orders only.
 

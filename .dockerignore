@@ -4,7 +4,6 @@
 !money_mintter/*.py
 !money_mintter/calendar/*.py
 !money_mintter/strategy/*.py
-!money_mintter/strategy/ict/*.py
 !money_mintter/core/*.py
 money_mintter/core/analyzer.py
 money_mintter/core/candidates.py

@@ -1,27 +1,19 @@
 from __future__ import annotations
 
 import logging
-import math
-import socket
-import time
 import pytest
 import requests
 from datetime import datetime, timedelta, timezone
 from unittest.mock import MagicMock
 from types import SimpleNamespace
 
-import tempfile
-from alpaca.trading.enums import AssetStatus, AssetClass
 from money_mintter.config import Settings
 from money_mintter.core.live_bot import (
     ConnectivityError,
     is_connectivity_error,
     LivePortfolioManager,
     LiveMarketBot,
-    MarketScanner,
-    discover_universe as original_discover_universe,
 )
-from money_mintter.domain import Side
 
 
 @pytest.fixture(autouse=True)
@@ -61,7 +53,6 @@ def test_run_once_outage_recovery_and_kill_switch(monkeypatch):
     bot.stock_client = MagicMock()
     bot.portfolio_manager.trading_client = bot.trading_client
     bot.portfolio_manager.fetch_open_order_symbols = MagicMock(return_value=set())
-    bot.scanner.stock_client = bot.stock_client
 
     bot.portfolio_manager.fetch_account_and_positions = MagicMock(
         side_effect=requests.exceptions.ConnectionError("network down")
@@ -78,8 +69,9 @@ def test_run_once_outage_recovery_and_kill_switch(monkeypatch):
     bot.portfolio_manager.fetch_account_and_positions = MagicMock(
         return_value=(100000.0, 100000.0, 200000.0, [], [], set())
     )
-    bot.scanner.scan_universe = MagicMock(return_value=([], []))
-    bot.portfolio_manager.submit_bracket_orders = MagicMock(return_value=0)
+    bot.morning = MagicMock()
+    bot.morning.window.opening = now
+    bot.morning.cycle.return_value = {"orders_sent":0}
 
     res_success = bot.run_once(now + timedelta(seconds=120))
     assert res_success.get("error") is None or res_success.get("error") is False
@@ -100,7 +92,6 @@ def test_outage_exceeds_max_outage_minutes():
     bot.stock_client = MagicMock()
     bot.portfolio_manager.trading_client = bot.trading_client
     bot.portfolio_manager.fetch_open_order_symbols = MagicMock(return_value=set())
-    bot.scanner.stock_client = bot.stock_client
     bot.settings = Settings(max_outage_minutes=1)
 
     now = datetime(2026, 10, 22, 10, 0, tzinfo=timezone.utc)
@@ -114,27 +105,6 @@ def test_outage_exceeds_max_outage_minutes():
     bot.run_once(now + timedelta(seconds=65))
     assert bot.kill_switch.tripped is True
     assert "outage" in bot.kill_switch.reason.lower()
-
-
-def test_scanner_connectivity_vs_runtime_error():
-    # Breaks if scan_universe connectivity error counting or ConnectivityError raise is removed
-    bot = LiveMarketBot()
-    bot.trading_client.get_all_positions = MagicMock(return_value=[])
-    bot.global_universe = ["AAPL", "MSFT"]
-    bot.scanner.global_universe = ["AAPL", "MSFT"]
-    bot.portfolio_manager.last_equity = 100000.0
-    bot.portfolio_manager.fetch_account_and_positions = MagicMock(
-        return_value=(100000.0, 100000.0, 200000.0, [], [], set())
-    )
-    bot.portfolio_manager.fetch_open_order_symbols = MagicMock(return_value=set())
-    bot.scanner.stock_client.get_stock_bars = MagicMock(side_effect=requests.exceptions.ConnectionError("net down"))
-    open_time = datetime(2026, 10, 21, 14, 0, tzinfo=timezone.utc)
-    with pytest.raises(ConnectivityError):
-        bot.run_cycle(open_time)
-
-    bot.scanner.stock_client.get_stock_bars = MagicMock(side_effect=ValueError("bad value"))
-    with pytest.raises(RuntimeError):
-        bot.run_cycle(open_time)
 
 
 def test_flatten_without_journal_closes_all_broker_positions_and_cancels_gtc_orders():
@@ -426,118 +396,3 @@ def test_mid_session_outage_continuation_and_flatten():
     res = bot.run_session(now_fn=mock_now, sleep_fn=mock_sleep)
     assert res["status"] == "completed"
     bot.portfolio_manager.flatten_all.assert_called_once()
-
-
-def test_discover_universe_layer2_failure_integration(monkeypatch) -> None:
-    monkeypatch.setattr("money_mintter.core.live_bot.discover_universe", original_discover_universe)
-
-    # Integration test: real discover_universe calling DailySuitabilityEngine where L2 fetch fails and no cache exists -> returns []
-    trading_client = MagicMock()
-    class MockAsset:
-        def __init__(self, symbol):
-            self.symbol = symbol
-            self.name = "Apple Inc"
-            self.exchange = "NASDAQ"
-            self.status = AssetStatus.ACTIVE
-            self.tradable = True
-            self.asset_class = AssetClass.US_EQUITY
-            self.shortable = True
-            self.fractionable = True
-            self.marginable = True
-
-    trading_client.get_all_assets.return_value = [MockAsset("AAPL")]
-
-    stock_client = MagicMock()
-    stock_client.get_stock_bars.side_effect = RuntimeError("Historical API down")
-
-    monkeypatch.setattr("money_mintter.core.live_bot.StockHistoricalDataClient", lambda *args, **kwargs: stock_client)
-    monkeypatch.setattr("money_mintter.core.suitability.StockHistoricalDataClient", lambda *args, **kwargs: stock_client)
-
-    logger = logging.getLogger("test_integration_outage")
-    with tempfile.TemporaryDirectory() as tmpdir:
-        monkeypatch.setenv("MONEY_MINTTER_TEMP_DIR", tmpdir)
-        monkeypatch.setenv("MM_CACHE_DIR", tmpdir)
-        # Requirement 1: Discovery returns an empty candidate pool through the real discovery and fallback path.
-        pool = original_discover_universe(trading_client, logger)
-        assert pool == []
-        # Confirm that the mocked historical-data client's get_stock_bars() was actually called and raised the intended failure
-        assert stock_client.get_stock_bars.called
-
-
-def test_live_market_bot_position_management_continuity_on_l2_failure(monkeypatch):
-    monkeypatch.setattr("money_mintter.core.live_bot.discover_universe", original_discover_universe)
-
-    # Integration/runtime test: LiveMarketBot initializes via real discover_universe encountering L2 failure with no cache,
-    # verifying monitoring, risk/safety control execution, new-entry suppression, and existing position management continuity.
-    trading_client = MagicMock()
-    class MockAsset:
-        def __init__(self, symbol):
-            self.symbol = symbol
-            self.name = "Apple Inc"
-            self.exchange = "NASDAQ"
-            self.status = AssetStatus.ACTIVE
-            self.tradable = True
-            self.asset_class = AssetClass.US_EQUITY
-            self.shortable = True
-            self.fractionable = True
-            self.marginable = True
-
-    trading_client.get_all_assets.return_value = [MockAsset("AAPL")]
-
-    stock_client = MagicMock()
-    stock_client.get_stock_bars.side_effect = RuntimeError("Historical API down")
-
-    monkeypatch.setattr("money_mintter.core.live_bot.TradingClient", lambda *args, **kwargs: trading_client)
-    monkeypatch.setattr("money_mintter.core.live_bot.StockHistoricalDataClient", lambda *args, **kwargs: stock_client)
-    monkeypatch.setattr("money_mintter.core.suitability.StockHistoricalDataClient", lambda *args, **kwargs: stock_client)
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        monkeypatch.setenv("MONEY_MINTTER_TEMP_DIR", tmpdir)
-        monkeypatch.setenv("MM_CACHE_DIR", tmpdir)
-
-        # Initialize bot without mocking discover_universe (testing real discovery and startup runtime path)
-        bot = LiveMarketBot()
-        assert bot.global_universe == []
-        # Confirm that the mocked historical-data client's get_stock_bars() was actually called during initialization
-        assert stock_client.get_stock_bars.called
-
-        # Spy on account & position monitoring and risk/safety controls
-        fetch_mock = MagicMock(return_value=(
-            50000.0, 100000.0, 100000.0,
-            [{"symbol": "AAPL", "quantity": 10, "current_price": 150.0}],
-            [{"symbol": "AAPL", "side": "BUY"}],
-            {"AAPL"}
-        ))
-        bot.portfolio_manager.fetch_account_and_positions = fetch_mock
-        bot.portfolio_manager.fetch_open_order_symbols = MagicMock(return_value=set())
-
-        check_daily_loss_mock = MagicMock(wraps=bot.kill_switch.check_daily_loss)
-        bot.kill_switch.check_daily_loss = check_daily_loss_mock
-
-        submit_orders_mock = MagicMock(return_value=0)
-        bot.portfolio_manager.submit_ict_instructions = submit_orders_mock
-
-        bot.portfolio_manager.last_equity = 100000.0
-        now = datetime(2026, 10, 22, 14, 0, tzinfo=timezone.utc)
-        res = bot.run_once(now)
-
-        # Assertions proving all requirements:
-        # 1. Discovery returned empty pool
-        # 2. Bot continues account and existing-position monitoring (fetch_account_and_positions called)
-        fetch_mock.assert_called_once()
-
-        # 3. Relevant risk and safety controls execute (check_daily_loss called)
-        check_daily_loss_mock.assert_called_once()
-
-        # 4. New-entry orders remain disabled (orders_sent == 0, submit_ict_instructions received empty instructions)
-        assert res.get("error") is not True
-        assert res.get("orders_sent", 0) == 0
-        submit_orders_mock.assert_called_once()
-        call_args = submit_orders_mock.call_args[0]
-        instructions_arg = call_args[0]
-        assert len(instructions_arg) == 0
-
-        # 5. Legitimate existing-position management and safety actions remain possible (AAPL is locked/managed in position-management-only mode)
-        locked_arg = call_args[1]
-        assert "AAPL" in locked_arg
-

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 import logging
 import time
 from math import isfinite
@@ -19,7 +19,7 @@ from money_mintter.core.http_timeout import apply_default_timeout
 from money_mintter.core.order_journal import OrderLifecycleJournal
 from money_mintter.core.session_lock import SessionLock
 from money_mintter.core.sip_quote_stream import SIPQuoteStream
-from money_mintter.strategy.ict.acquisition import fetch_ict_market_data
+from money_mintter.core.panel import MINUTE, read_sip
 
 
 def validate_paper(s: Settings) -> None:
@@ -87,20 +87,15 @@ def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False
         print(f"Market closed. Next open {clock.next_open}. Repeat during market hours for SIP checks.")
         return 3
 
-    print("Checking SIP bars for SPY on all five native timeframes...")
+    print("Checking completed SIP minutes for SPY...")
     now = clock.timestamp.astimezone(timezone.utc)
     if abs((datetime.now(timezone.utc) - now).total_seconds()) > 10:
         raise ValueError("Local and broker clocks differ by over ten seconds. Check time synchronization.")
-    bars = fetch_ict_market_data(data, "SPY", now - timedelta(days=live_bot.HISTORY_DAYS), now,
-                                 feed="sip", include_higher_timeframes=True)
-    if not (bars.b1_success and bars.b5_success and bars.higher_timeframes_success
-            and bars.daily_candles and bars.one_hour_candles and bars.four_hour_candles):
-        raise ValueError("Incomplete SIP history. Check data permissions and connectivity.")
-    for minutes, series in ((1, bars.b1_candles), (5, bars.b5_candles)):
-        boundary = now.replace(minute=now.minute // minutes * minutes, second=0, microsecond=0)
-        completed = [b for b in series if b.timestamp < boundary]
-        if len(completed) < 15 or completed[-1].timestamp != boundary - timedelta(minutes=minutes):
-            raise ValueError(f"Missing recent closed {minutes}m SPY bars. Retry after a full bar closes.")
+    boundary = now.replace(second=0,microsecond=0)
+    bars = read_sip(data,["SPY"],boundary-15*MINUTE,boundary).get("SPY",[])
+    if len(bars)!=15 or any(b.timestamp!=boundary-(15-i)*MINUTE or not b.volume>0
+                            for i,b in enumerate(bars)):
+        raise ValueError("Missing a completed SPY minute. Retry after the SIP bar closes.")
 
     print("Checking the production SIP quote stream...")
     stream = SIPQuoteStream(key, secret, logging.getLogger(__name__),
@@ -118,28 +113,21 @@ def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False
     if reconcile:
         reconcile_for_restart(broker)
     if scan:
-        print("Running one read-only production scan. First discovery can take several minutes.")
-        logger = logging.getLogger("paper.scan")
-        pool = live_bot.discover_universe(broker, logger, key)
-        if not pool:
-            raise ValueError("No validated daily pool. Check discovery, SIP permissions and data quality.")
-        scanner = live_bot.MarketScanner(pool, data, logger)
-        scanner.paper = True
-        scanner.candidate_limit = min(8, s.max_deep_candidates)
-        scanner.set_paper_budget(s, equity, buying_power)
-        clock = broker.get_clock()
-        if not clock.is_open:
-            raise ValueError("Market closed during discovery. Repeat during regular hours.")
-        now = clock.timestamp.astimezone(timezone.utc)
-        instructions, _ = scanner.scan_universe(now, set())
-        print(f"Daily pool {len(pool)}, shortlisted {scanner.last_l4_selected}, "
-              f"ICT evaluations {scanner.ict_evaluation_successes}, signals {len(instructions)}.")
-        if scanner.benchmark_unavailable or scanner.last_scan_errors or scanner.ict_errors:
-            raise ValueError("Scan incomplete. Check SPY and symbol acquisition errors.")
-        if not scanner.ict_evaluation_successes:
-            print("No completed ICT evaluations. Retry after warm-up or when candidates qualify.")
-            return 3
-        print("Read-only scan complete. No signal is required. No orders were sent.")
+        from money_mintter.core.observation import prepare, decisions
+        from money_mintter.core.panel import SessionBars
+        print("Preparing the 500-stock SIP panel. First discovery can take several minutes.")
+        w,panel,prior,assets=prepare(broker,data,s,os.getenv("MM_CACHE_DIR","data/cache"))
+        if w.through < w.opening+30*MINUTE:
+            print(f"Panel ready, {len(panel.members)} members. First decision at 10:00 New York time.")
+            return 0
+        series=SessionBars(panel).update(data,w.through,time.monotonic()+s.max_outage_minutes*60)
+        snapshots=list(decisions(w,panel,series))
+        if not snapshots or any(not rows or next(iter(rows.values())).spy is None
+                                for _,rows,_,_ in snapshots):
+            raise ValueError("Incomplete morning grid or missing SPY benchmark.")
+        stamp,rows,predictions,_=snapshots[-1]
+        print(f"Last decision {stamp}, coverage {len(rows)}/{len(panel.members)}, "
+              f"predictions {len(predictions)}, prior levels {len(prior)}. No orders sent.")
     return 0
 
 

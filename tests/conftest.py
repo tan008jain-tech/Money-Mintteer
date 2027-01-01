@@ -9,13 +9,6 @@ def _isolate_environment(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _mock_default_discovery(request, monkeypatch: pytest.MonkeyPatch):
-    if "test_dynamic_universe.py" not in str(request.path):
-        monkeypatch.setattr("money_mintter.core.live_bot.discover_universe", lambda client, logger, api_key: ["AAPL", "MSFT", "NVDA", "TSLA", "AMZN"])
-
-
-
-@pytest.fixture(autouse=True)
 def _offline_http(monkeypatch):
     """Fail closed before any accidentally unmocked Alpaca HTTP request."""
     import requests

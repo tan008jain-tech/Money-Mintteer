@@ -53,7 +53,7 @@ def calendar_window(calendar, now, settings):
     return Window(opening,close,through,cutoff,flatten,prior)
 
 
-def collect(broker, data, settings, directory):
+def prepare(broker, data, settings, directory):
     clock = broker.get_clock()
     now = clock.timestamp
     if now.utcoffset() is None or abs((datetime.now(timezone.utc)-now).total_seconds()) > 10:
@@ -61,8 +61,6 @@ def collect(broker, data, settings, directory):
     day = now.astimezone(NY).date()
     calendar = broker.get_calendar(GetCalendarRequest(start=day-timedelta(days=16),end=day))
     window = calendar_window(calendar,now,settings)
-    if window.through < window.opening+30*MINUTE:
-        raise ValueError("The first decision is available after 10:00 New York time")
     assets = broker.get_all_assets(GetAssetsRequest(asset_class=AssetClass.US_EQUITY,
                                                      status=AssetStatus.ACTIVE))
     _, metadata, _ = StructuralEligibilityEngine().filter_universe(assets,logging.getLogger(__name__))
@@ -76,7 +74,14 @@ def collect(broker, data, settings, directory):
                      daily=True,deadline=deadline)
     previous = {s:(b[0].high,b[0].low) for s,b in daily.items()
                 if len(b)==1 and isfinite(b[0].volume) and b[0].volume>0}
-    series = SessionBars(panel).update(data,window.through,deadline)
+    return window, panel, previous, metadata
+
+
+def collect(broker, data, settings, directory):
+    window, panel, previous, metadata = prepare(broker,data,settings,directory)
+    if window.through < window.opening+30*MINUTE:
+        raise ValueError("The first decision is available after 10:00 New York time")
+    series = SessionBars(panel).update(data,window.through,monotonic()+settings.max_outage_minutes*60)
     if not series.get("SPY"):
         raise ValueError("No SIP benchmark data")
     return window,panel,series,previous,metadata

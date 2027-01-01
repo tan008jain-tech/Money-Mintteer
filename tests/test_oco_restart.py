@@ -1,16 +1,13 @@
 """Synthetic broker responses only. No paper credentials or captured order IDs."""
 from copy import deepcopy
-from datetime import datetime, timezone
 import logging
 from types import SimpleNamespace
 
 import pytest
 from alpaca.trading.enums import OrderSide, OrderStatus
 
-from money_mintter.config import Settings
 from money_mintter.core.live_bot import LivePortfolioManager, _verify_oco_protection_order
 from money_mintter.core.order_journal import OrderLifecycleJournal, snapshot_order
-from money_mintter.domain import Side
 from money_mintter.main import reconcile_for_restart
 
 
@@ -122,10 +119,6 @@ def test_restart_reconciles_once_and_blocks_same_sweep(tmp_path, monkeypatch):
         assert journal.closed_trade_outcomes(require_reconciled=True)[0]["realized_gross_pnl_usd"] == -1
         assert len(journal.read_events()) == 11
         assert journal.read_events()[-1]["event_type"] == "protective_order_closed_by_emergency"
-        signal = SimpleNamespace(symbol="XYZ", sweep_ns=123, timestamp=datetime.now(timezone.utc),
-                                 side=Side.SELL, score=6)
-        monkeypatch.setattr(manager, "_get_execution_quote", lambda *args: pytest.fail("duplicate setup"))
-        assert manager.submit_ict_instructions([signal], set(), 2500, Settings()) == 0
 
 
 @pytest.mark.parametrize("fault", ["missing", "owner", "position", "open", "stop", "group",

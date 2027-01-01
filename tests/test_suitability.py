@@ -11,9 +11,8 @@ import pandas as pd
 
 from alpaca.data.enums import DataFeed
 from money_mintter.config import Settings
-from money_mintter.core.suitability import DailySuitabilityEngine, SuitabilityResult, SymbolSuitabilityMetrics
+from money_mintter.core.suitability import DailySuitabilityEngine, SuitabilityResult
 from money_mintter.core.eligibility import StructuralEligibilityEngine
-from money_mintter.core.live_bot import MarketScanner, discover_universe
 
 
 class MockBar:
@@ -348,8 +347,9 @@ def test_position_management_continuity_on_l2_failure() -> None:
     assert "AAPL" in locked_syms
     assert len(open_pos) == 1
 
-    orders_sent = pm.submit_bracket_orders([], locked_syms, equity, settings)
-    assert orders_sent == 0
+    from money_mintter.core.morning_session import capacity_from_snapshot
+    assert capacity_from_snapshot(pm,settings,equity,bp,open_pos,locked_syms) is None
+    client.submit_order.assert_not_called()
 
 
 def test_bypass_paths_never_leak_raw_layer1() -> None:
@@ -959,6 +959,3 @@ def test_sip_request_15m_lag_and_ny_date_filtering() -> None:
         assert metrics is not None
         assert metrics.valid_bar_count == 1
         assert metrics.latest_close == 102.0  # past_bar close
-
-
-
