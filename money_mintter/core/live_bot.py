@@ -3947,10 +3947,11 @@ class LivePortfolioManager:
 
 class LiveMarketBot:
     """Master Orchestrator class managing the trading lifecycle, dashboard server, and execution loops."""
-    def __init__(self, *, defer_discovery: bool = False) -> None:
-        load_dotenv()
+    def __init__(self, *, defer_discovery: bool = False, settings: Settings | None = None) -> None:
+        if settings is None:
+            load_dotenv()
         self.logger = self.setup_logging()
-        self.settings = Settings()
+        self.settings = settings or Settings()
         historical_feed = self.settings.alpaca_historical_feed.strip().lower()
         realtime_feed = self.settings.alpaca_realtime_feed.strip().lower()
         fallback_enabled = self.settings.alpaca_allow_historical_feed_fallback
@@ -4912,10 +4913,12 @@ def _sleep_until(target_dt: datetime, now_fn, sleep_fn) -> None:
             break
 
 
-def main() -> int:
+def main(*, settings: Settings | None = None) -> int:
     print("==================================================")
-    load_dotenv()
-    print(f" {Settings().trading_mode.upper()} TRADING SESSION MODE ACTIVE")
+    if settings is None:
+        load_dotenv()
+        settings = Settings()
+    print(f" {settings.trading_mode.upper()} TRADING SESSION MODE ACTIVE")
     print("==================================================")
     lock_path = os.path.join(os.getenv("MM_LOG_DIR", "logs"), "mm_session.lock")
     lock = SessionLock(lock_path)
@@ -4925,7 +4928,7 @@ def main() -> int:
 
     try:
         # Broker inventory must be checked before slow first-time discovery.
-        bot = LiveMarketBot(defer_discovery=True)
+        bot = LiveMarketBot(defer_discovery=True, settings=settings)
         try:
             res = bot.run_session()
         finally:

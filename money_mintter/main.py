@@ -153,7 +153,7 @@ def main() -> int:
         print(f"Configuration error: {exc}")
         return 2
     if args.session:
-        return live_bot.main()
+        return live_bot.main(settings=settings)
     lock = SessionLock(os.path.join(os.getenv("MM_LOG_DIR", "logs"), "mm_session.lock"))
     if not lock.acquire():
         print("Cannot lock the log directory. Check permissions and existing sessions.")
