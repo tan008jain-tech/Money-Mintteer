@@ -24,7 +24,7 @@ def test_stable_key_across_restarts_and_distinct_sides():
         Signal('ABC', AT.replace(tzinfo=None), Pattern.PULLBACK, Side.BUY, 2)
 
 
-@pytest.mark.parametrize("args", [[], ["--scan"], ["--reconcile"], ["--check"], ["--session"]])
+@pytest.mark.parametrize("args", [[], ["--scan"], ["--reconcile"], ["--check"], ["--observe"], ["--session"]])
 def test_launch_has_one_explicit_writer(monkeypatch, args):
     import money_mintter.main as launcher
     monkeypatch.setattr("sys.argv", ["mm"] + args)

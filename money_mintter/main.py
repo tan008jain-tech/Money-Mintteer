@@ -52,7 +52,7 @@ def reconcile_for_restart(broker) -> None:
     print(f"Restart check passed. Account flat. Latest saved sweep: {symbol} {sweep}. No orders sent.")
 
 
-def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False) -> int:
+def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False, observe: bool = False) -> int:
     """Broker reads only. Journal writes require explicit reconciliation."""
     key, secret = s.alpaca_api_key, s.alpaca_secret_key
     broker = live_bot._create_trading_client(s, key, secret)
@@ -74,6 +74,12 @@ def check_connection(s: Settings, *, scan: bool = False, reconcile: bool = False
     orders = broker.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN))
     if positions != [] or orders != []:
         raise ValueError("Account not confirmed flat. Review positions and open orders in Alpaca.")
+    if observe:
+        from money_mintter.core.morning_report import observe as run_observation
+        from money_mintter.core.risk import Capacity
+        print("Reconstructing the latest US morning from SIP. First monthly discovery can take several minutes.")
+        return run_observation(broker, data, s, Capacity(equity,buying_power,0,0,frozenset()),
+                               os.getenv("MM_LOG_DIR","logs"),os.getenv("MM_CACHE_DIR","data/cache"))
     started = time.monotonic()
     clock = broker.get_clock()
     clock_received = time.monotonic()
@@ -142,6 +148,8 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--check", action="store_true", help="Check paper connectivity without trading (default)")
     mode.add_argument("--scan", action="store_true", help="Also run one real scan without sending orders")
+    mode.add_argument("--observe", action="store_true",
+                      help="Write a read-only morning study from completed SIP minutes")
     mode.add_argument("--reconcile", action="store_true",
                       help="Check paper and SIP, reconcile the existing local journal without trading")
     mode.add_argument("--session", action="store_true", help="Run one Alpaca paper session with order execution")
@@ -160,6 +168,8 @@ def main() -> int:
         print("Cannot lock the log directory. Check permissions and existing sessions.")
         return 4
     try:
+        if args.observe:
+            return check_connection(settings, observe=True)
         return check_connection(settings, scan=args.scan, reconcile=args.reconcile)
     except ValueError as exc:
         print(f"Check incomplete: {exc}")
