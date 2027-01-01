@@ -42,11 +42,15 @@ def reconcile_for_restart(broker) -> None:
         raise ValueError("Journal unresolved. Keep the original journal and do not restart.")
     journal.closed_trade_outcomes(require_reconciled=True)
     records = journal.owned_order_records()
-    if (not manager.filled_sweeps or journal.owned_position_quantities()
+    filled = [key for key, state in journal.setup_states().items() if state == "filled"]
+    if ((not manager.filled_sweeps and not filled) or journal.owned_position_quantities()
             or any(r.get("status") not in TERMINAL_ORDER_STATUSES for r in records.values())
             or broker.get_all_positions() != []
             or broker.get_orders(GetOrdersRequest(status=QueryOrderStatus.OPEN)) != []):
         raise ValueError("Cannot confirm flat account, terminal orders and saved trade history.")
+    if filled:
+        print(f"Restart check passed. Flat account and {len(filled)} saved morning entries. No orders sent.")
+        return
     symbol, sweep = max(manager.filled_sweeps, key=lambda pair: pair[1])
     print(f"Restart check passed. Account flat. Latest saved sweep: {symbol} {sweep}. No orders sent.")
 

@@ -1218,6 +1218,7 @@ class LivePortfolioManager:
         self._last_equity_date = None
         self.on_unprotected: Any | None = None
         self.filled_sweeps: set[tuple[str, int]] = set()
+        self.setup_states: dict[str, str] = {}
         self.verified_positions = {}
         self.verified_exits: dict[str, tuple[float, float]] = {}
         self.entry_cutoff: datetime | None = None
@@ -1980,6 +1981,51 @@ class LivePortfolioManager:
             )
         return self.order_journal_healthy
 
+    def _verify_portions(self, symbol, quantity, entry, groups, intents):
+        """Read-only recovery of independently linked protections, counted once per group."""
+        side = "sell" if quantity > 0 else "buy"
+        active = []
+        occupied_ids, group_ids = set(), set()
+        total = Decimal(0)
+        for parent_id, event in groups.items():
+            saved = event["protective_order"]
+            intent = intents[event["client_order_id"]]
+            if not parent_id or intent["entry_order_id"] != entry["order_id"]:
+                raise ValueError("Protection belongs to a different entry")
+            order = self.trading_client.get_order_by_id(parent_id, filter=GetOrderByIdRequest(nested=True))
+            group_id = _broker_order_field(order, "group_id")
+            legs = _broker_order_field(order, "legs") or []
+            child_id = _broker_order_field(legs[0], "id") if len(legs)==1 else None
+            if (str(_broker_order_field(order, "id")) != str(parent_id)
+                    or str(group_id) != str(saved.get("group_id"))
+                    or str(child_id) != str(event["child_orders"][0]["order_id"])
+                    or not child_id or group_id in group_ids or occupied_ids.intersection((parent_id,child_id))):
+                raise ValueError("Conflicting protection identifiers")
+            group_ids.add(group_id)
+            occupied_ids.update((parent_id,child_id))
+            size = Decimal(str(intent["requested_qty"]))
+            if not size.is_finite() or size <= 0 or not _broker_order_price_matches(order, "qty", size):
+                raise ValueError("Invalid exit allocation")
+            total += size
+            closed = (_broker_order_text(order, "status") == "filled"
+                      or _broker_order_text(legs[0], "status") == "filled")
+            remaining = size - Decimal(str(_broker_order_field(order, "filled_qty") or 0))
+            ok, why = _verify_oco_protection_order(
+                order, symbol=symbol, side=side, quantity=size if closed else remaining,
+                take_profit_price=intent["take_profit_price"], stop_loss_price=intent["stop_loss_price"],
+                closed=closed)
+            if not ok:
+                raise ValueError(why)
+            if not closed:
+                active.append((remaining,float(intent["stop_loss_price"]),float(intent["take_profit_price"])))
+        if (total != Decimal(str(entry["filled_qty"])) or not active
+                or sum(x[0] for x in active) != abs(Decimal(str(quantity)))):
+            raise ValueError("Group coverage does not match signed inventory")
+        conservative = min if quantity > 0 else max
+        stop = conservative(x[1] for x in active)
+        self.verified_positions[normalize_symbol(symbol)] = (float(quantity), stop)
+        self.verified_exits[symbol] = (stop, conservative(x[2] for x in active))
+
     def _check_open_ioc_protection(self, journal: OrderLifecycleJournal) -> None:
         events = journal.read_events()
         entries = {}
@@ -1997,7 +2043,10 @@ class LivePortfolioManager:
             elif kind == "protective_order_intent":
                 intents[event["client_order_id"]] = event
             elif kind == "protective_order_submitted":
-                confirmed[str(event.get("entry_order_id"))] = event
+                entry_id = str(event.get("entry_order_id"))
+                group = (event.get("protective_order") or {}).get("order_id")
+                confirmed.setdefault(entry_id, {})[group] = event
+        self.setup_states = journal.setup_states()
         filled_ids = {ev.get("client_order_id") for ev in events
                       if ev.get("event_type") == "entry_order_finalized"
                       and Decimal(str((ev.get("entry_order") or {}).get("filled_qty")
@@ -2026,7 +2075,11 @@ class LivePortfolioManager:
                     continue  # Only historical bracket records in an offline journal.
                 raise ValueError(f"{symbol}: broker exposure without a matching IOC entry")
             entry = entries[symbol]
-            event = confirmed.get(str(entry["order_id"]), {})
+            groups = confirmed.get(str(entry["order_id"]), {})
+            if len(groups) > 1:
+                self._verify_portions(symbol, quantity, entry, groups, intents)
+                continue
+            event = next(iter(groups.values()), {})
             parent = event.get("protective_order") or {}
             intent = intents.get(event.get("client_order_id"), {})
             if not parent.get("order_id") or not intent:

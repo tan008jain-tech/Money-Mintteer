@@ -161,3 +161,49 @@ def test_restart_check_rejects_empty_history(tmp_path, monkeypatch):
     monkeypatch.setenv("MM_LOG_DIR", str(tmp_path))
     with pytest.raises(ValueError, match="empty journal"):
         reconcile_for_restart(Broker())
+
+
+def test_setup_ownership_survives_uncertain_and_delayed_events(tmp_path):
+    journal = OrderLifecycleJournal(tmp_path/"events.jsonl")
+    key = "morning.v1/ABC/pullback/BUY"
+    journal.append("entry_intent", setup_id=key, plan_version=1, client_order_id="mm-ict-1")
+    journal.append("entry_submission_uncertain", client_order_id="mm-ict-1")
+    assert journal.setup_states() == {key:"reserved"}
+    journal.append("entry_order_finalized", client_order_id="mm-ict-1", entry_order={"filled_qty":"1"})
+    for _ in range(3):
+        assert journal.setup_states() == {key:"filled"}
+    journal.append("entry_intent", setup_id=key, plan_version=1, client_order_id="mm-ict-2")
+    with pytest.raises(ValueError):
+        journal.setup_states()
+
+
+@pytest.mark.parametrize("side", ["sell","buy"])
+@pytest.mark.parametrize("done", [False,True])
+def test_multiple_protections_are_not_overwritten(side,done):
+    groups, intents, orders = {}, {}, {}
+    entry = {"order_id":"E","filled_qty":10}
+    broker = SimpleNamespace(get_order_by_id=lambda oid,filter: orders[oid])
+    manager = LivePortfolioManager(broker, logging.getLogger())
+    for name,qty in (("first",3),("rest",7)):
+        order = group(side)
+        leg = order["legs"][0]
+        for o in (order,leg):
+            o.update(group_id="G"+name,id=o["id"]+name,qty=qty)
+        if name=="first" and done:
+            order.update(status="filled",filled_qty=qty)
+            leg["status"]="canceled"
+        oid=order["id"]
+        orders[oid]=order
+        groups[oid]=dict(client_order_id=name,protective_order=snapshot_order(order),
+                         child_orders=[snapshot_order(leg)])
+        intents[name]=dict(entry_order_id="E",requested_qty=qty,
+                           take_profit_price=order["limit_price"],stop_loss_price=leg["stop_price"])
+    amount=(7 if done else 10)*(1 if side=="sell" else -1)
+    for _ in range(2):
+        manager._verify_portions("XYZ",amount,entry,groups,intents)
+        assert manager.verified_positions["XYZ"][0]==amount
+    with pytest.raises(ValueError):
+        manager._verify_portions("XYZ",amount+1,entry,groups,intents)
+    leg["group_id"]="different"
+    with pytest.raises(ValueError):
+        manager._verify_portions("XYZ",amount,entry,groups,intents)

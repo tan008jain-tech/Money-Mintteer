@@ -121,6 +121,8 @@ def snapshot_order(
         "filled_qty": _value(order, "filled_qty"),
         "filled_avg_price": _value(order, "filled_avg_price"),
         "submitted_at": _value(order, "submitted_at"),
+        "replaces": _value(order, "replaces"),
+        "replaced_by": _value(order, "replaced_by"),
         "filled_at": _value(order, "filled_at"),
         "group_id": _value(order, "group_id"),
         "group_role": _value(order, "group_role"),
@@ -680,6 +682,41 @@ class OrderLifecycleJournal:
                         status_by_id[order_id] = str(snapshot.get("status") or "unknown").strip().lower()
         return sorted(order_id for order_id in legacy_ids if status_by_id.get(order_id) not in terminal)
 
+    def setup_states(self) -> dict[str, str]:
+        """Project versioned paper attempts. An ambiguous write remains reserved."""
+        attempts = {}
+        states = {}
+        for event in self.read_events():
+            kind = event["event_type"]
+            cid = event.get("client_order_id")
+            if kind == "entry_intent" and event.get("setup_id"):
+                key = event["setup_id"]
+                if (event.get("plan_version") != 1 or not isinstance(key, str)
+                        or not key.startswith("morning.v1/") or not isinstance(cid, str)
+                        or not cid.startswith(MONEY_MINTTER_CLIENT_ORDER_PREFIX)):
+                    raise ValueError("Unrecognized setup identity")
+                if cid in attempts and attempts[cid] != key:
+                    raise ValueError("Conflicting setup ownership")
+                if key in states and cid not in attempts:
+                    raise ValueError("Repeated order for the same setup")
+                attempts[cid] = key
+                states.setdefault(key, "reserved")
+            elif cid in attempts:
+                key = attempts[cid]
+                if kind == "entry_order_finalized":
+                    order = event.get("entry_order") or {}
+                    filled = Decimal(str(order.get("filled_qty", event.get("filled_qty"))))
+                    if not filled.is_finite() or filled < 0:
+                        raise ValueError("Invalid fill quantity")
+                    if filled > 0:
+                        states[key] = "filled"
+                    elif states[key] != "filled":
+                        states[key] = "empty"
+                elif kind in {"entry_submission_aborted", "entry_submission_rejected", "entry_order_unfilled"}:
+                    if states[key] != "filled":
+                        states[key] = "empty"
+        return states
+
     def has_unresolved_entry_intents(
         self,
         client_order_prefix: str = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
@@ -954,6 +991,7 @@ class OrderLifecycleJournal:
                     {
                         "entry_order_id": order_id,
                         "exit_order_ids": set(),
+                        "exit_sizes": {},
                         "symbol": symbol,
                         "side": "long" if side_sign > 0 else "short",
                         "opened_quantity": Decimal("0"),
@@ -996,6 +1034,8 @@ class OrderLifecycleJournal:
                 matched = min(remaining, abs(lot["signed_quantity"]))
                 trade = lot["trade"]
                 trade["exit_order_ids"].add(order_id)
+                sizes = trade["exit_sizes"]
+                sizes[order_id] = sizes.get(order_id, Decimal(0)) + matched
                 if lot["signed_quantity"] > 0:
                     trade_pnl = (price - lot["entry_price"]) * matched
                 else:
@@ -1021,9 +1061,10 @@ class OrderLifecycleJournal:
                     cost_per_share = cost_model.get("estimated_round_trip_cost_per_share_usd")
                     cost_available = has_component_model or cost_per_share is not None
                     if has_component_model:
-                        commission = Decimal("2") * max(
-                            cost_model["estimated_commission_per_order_usd"],
-                            cost_model["estimated_commission_per_share_usd"] * trade["opened_quantity"],
+                        commission = sum(
+                            max(cost_model["estimated_commission_per_order_usd"],
+                                cost_model["estimated_commission_per_share_usd"] * size)
+                            for size in (trade["opened_quantity"], *trade["exit_sizes"].values())
                         )
                         exit_costs = trade["opened_quantity"] * (
                             cost_model["estimated_exit_spread_per_share_usd"]
