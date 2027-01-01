@@ -75,3 +75,56 @@ class ProtectedPosition:
     average: float
     groups: tuple[str, ...]
     exited: int = 0
+
+
+def on_grid(at: datetime, close: datetime | None = None) -> bool:
+    if at.utcoffset() is None:
+        raise ValueError("Decision must be timezone aware")
+    local = at.astimezone(NY)
+    return (local.weekday() < 5 and 10 <= local.hour < 12 and local.minute % 15 == 0
+            and local.second == local.microsecond == 0
+            and (close is None or at + timedelta(minutes=60) < close))
+
+
+def ranked_signals(rows, seen: set, *, excluded=(), close=None, reference=False):
+    """Evaluate a complete grid snapshot once. Persist/reconstruct seen before a late start."""
+    from math import isclose, isfinite
+    ranked = []
+    keys = set()
+    for row in rows:
+        if not on_grid(row.at, close):
+            continue
+        event = (row.at.astimezone(NY).date(), row.symbol)
+        key = event, row.at
+        if key in keys:
+            raise ValueError("Duplicate observation")
+        keys.add(key)
+        d = row.direction
+        absolute = abs(row.move15)
+        extreme = absolute > 200 and not isclose(absolute, 200, rel_tol=0, abs_tol=1e-9)
+        first = extreme and event not in seen
+        if extreme:
+            seen.add(event)
+        if (not d or row.symbol in excluded or (reference and not row.affordable_band)
+                or row.spy is None or not isfinite(row.spy)):
+            continue
+        if first and d*row.spy < 0:
+            ranked.append(Signal(row.symbol, row.at, Pattern.REVERSAL,
+                                 Side.SELL if d > 0 else Side.BUY, row.span))
+        elif (d*row.spy > 0 and d*row.move5 < 0 and d*row.vwap_distance > 0
+              and row.proxy is not None and d*row.proxy > 0
+              and (row.breadth >= .65 if d > 0 else row.breadth <= .35)):
+            ranked.append(Signal(row.symbol, row.at, Pattern.PULLBACK,
+                                 Side.BUY if d > 0 else Side.SELL, absolute))
+    return sorted(ranked, key=lambda x: (x.pattern is Pattern.PULLBACK, -x.priority, x.symbol))
+
+
+def reference_slots(ranked, busy, capacity=5):
+    """Study occupancy only. Broker inventory must never expire by this timer."""
+    for signal in ranked:
+        for s in list(busy):
+            if busy[s] <= signal.at:
+                del busy[s]
+        if signal.symbol not in busy and len(busy) < capacity:
+            busy[signal.symbol] = signal.at + timedelta(minutes=signal.horizon)
+            yield signal

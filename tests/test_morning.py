@@ -47,3 +47,42 @@ def test_launch_has_one_explicit_writer(monkeypatch, args):
     else:
         write.assert_not_called()
         read.assert_called_once()
+
+
+def test_pattern_boundaries_and_occupancy():
+    from dataclasses import replace
+    from money_mintter.core.panel import Observation
+    from money_mintter.strategy.morning import on_grid, ranked_signals, reference_slots
+    assert sum(on_grid(AT + timedelta(minutes=i)) for i in range(-60, 360)) == 8
+    assert not on_grid(AT, AT+timedelta(hours=1))
+    for d in (1, -1):
+        a = Observation("A", AT, d, d*150, -d*10, 200, d*12, d*15, d*1,
+                        .65 if d==1 else .35, True)
+        b = replace(a, symbol="B", move15=d*201, spy=-d*30)
+        seen = set()
+        ranked = ranked_signals([a,b], seen)
+        assert [s.symbol for s in ranked] == ["B","A"]
+        assert [s.sign for s in ranked]==[-d,d]
+        assert not ranked_signals([b], seen)
+        for row in [replace(a, proxy=None), replace(a, spy=0), replace(b, move15=d*200),
+                    replace(a, move5=0), replace(a, breadth=.5), replace(a, vwap_distance=0)]:
+            assert not ranked_signals([row], set())
+        earlier = set()
+        ranked_signals([replace(b, spy=None)], earlier)
+        assert not ranked_signals([replace(b, at=AT+timedelta(minutes=15))], earlier)
+        busy = {}
+        assert list(reference_slots(ranked, busy, 1)) == ranked[:1]
+        assert not list(reference_slots(ranked, busy, 1))
+        later = replace(ranked[1], at=AT+timedelta(minutes=30))
+        assert list(reference_slots([later], busy, 1)) == [later]
+
+
+def test_deterministic_across_input_order():
+    from money_mintter.core.panel import Observation
+    from money_mintter.strategy.morning import ranked_signals
+    import random
+    rng = random.Random(22)
+    rows = [Observation(str(i),AT,1,75,-1,1,1,2,3,.75,True) for i in range(500)]
+    for _ in range(25):
+        rng.shuffle(rows)
+        assert [s.symbol for s in ranked_signals(rows,set())] == sorted(r.symbol for r in rows)
