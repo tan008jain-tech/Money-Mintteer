@@ -759,7 +759,7 @@ class OrderLifecycleJournal:
         self,
         client_order_prefix: str | tuple[str, ...] = MONEY_MINTTER_CLIENT_ORDER_PREFIX,
     ) -> bool:
-        """Return True while an accepted entry has unresolved OCO protection."""
+        """Return True for unresolved protection or market close submissions."""
         intents: set[str] = set()
         resolved: set[str] = set()
         for event in self.read_events():
@@ -770,9 +770,10 @@ class OrderLifecycleJournal:
             ):
                 continue
             event_type = event.get("event_type")
-            if event_type == "protective_order_intent":
+            if event_type in {"protective_order_intent", "emergency_close_intent"}:
                 intents.add(client_order_id)
-            elif event_type in PROTECTION_RESOLUTIONS:
+            elif (event_type in PROTECTION_RESOLUTIONS
+                  or event_type == "unprotected_position_emergency_flatten_submitted"):
                 resolved.add(client_order_id)
         return bool(intents - resolved)
 
@@ -924,7 +925,7 @@ class OrderLifecycleJournal:
         cost_model_by_client_id: dict[str, dict[str, Decimal]] = {}
         for event in self.read_events():
             client_id = event.get("client_order_id")
-            if event.get("event_type") != "entry_intent" or not isinstance(client_id, str):
+            if event.get("event_type") not in {"entry_intent","entry_repriced"} or not isinstance(client_id, str):
                 continue
             model: dict[str, Decimal] = {}
             for field_name in (

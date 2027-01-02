@@ -38,7 +38,7 @@ from money_mintter.core.panel import read_sip
 from money_mintter.core.morning_session import MorningSession, capacity_from_snapshot
 from money_mintter.strategy.morning import NY
 from money_mintter.domain import Side
-from money_mintter.strategy.structure import plan_valid
+from money_mintter.strategy.structure import plan_valid, quote_spread, reprice_plan
 
 
 def _value_for_journal(item: Any, name: str, default: Any = None) -> Any:
@@ -630,8 +630,17 @@ class LivePortfolioManager:
             # including when the new stop has already closed the position.
             linked = {e["replacement_of"] for e in events if e.get("replacement_of")}
             linked.update(e["old_stop_id"] for e in events if e["event_type"]=="stop_unchanged_closed")
+            acknowledged_closes = {e["client_order_id"] for e in events
+                                   if e["event_type"] == "unprotected_position_emergency_flatten_submitted"
+                                   and e.get("client_order_id")}
             recovered = False
             for item in events:
+                if (item["event_type"] == "emergency_close_intent"
+                        and item["client_order_id"] not in acknowledged_closes):
+                    # Restart recovery is read-only at the broker, even if the POST was lost.
+                    close = self.trading_client.get_order_by_client_id(item["client_order_id"])
+                    self._record_unwind_ack(close, item)
+                    recovered = True
                 if (item["event_type"]=="stop_replace_intent" and item["old_stop_id"] not in linked
                         and self._recover_stop(item)):
                     recovered = True
@@ -1189,8 +1198,6 @@ class LivePortfolioManager:
                             for i,b in enumerate(path))):
                     self.logger.info("Runner %s waiting for contiguous SIP bars",sym)
                     continue
-                if self.quote_stream:
-                    self.quote_stream.subscribe({sym})
                 quote = self._get_execution_quote(sym,Side.BUY if d>0 else Side.SELL,path[-1].close,settings)
                 if not quote:
                     continue
@@ -1578,6 +1585,104 @@ class LivePortfolioManager:
             symbols.add(normalized)
         return symbols
 
+    @staticmethod
+    def _unwind_state(order, intent, expected_id=None, previous=0):
+        """A cancel acknowledgement is not proof that a market order stopped filling."""
+        oid = str(_broker_order_field(order, "id") or "")
+        qty = intent["requested_qty"]
+        status = _broker_order_text(order, "status")
+        filled = Decimal(str(_broker_order_field(order, "filled_qty")))
+        if (not oid or (expected_id is not None and oid != expected_id)
+                or _broker_order_field(order, "client_order_id") != intent["client_order_id"]
+                or _broker_order_text(order, "symbol").upper() != intent["symbol"]
+                or _broker_order_text(order, "side") != intent["side"]
+                or _broker_order_text(order, "type") != "market"
+                or _broker_order_text(order, "time_in_force") != "day"
+                or not _broker_order_price_matches(order, "qty", qty)
+                or not filled.is_finite() or not previous <= filled <= qty
+                or filled != filled.to_integral_value()
+                or (status == "filled") != (filled == qty)
+                or status not in {"accepted", "pending_new", "new", "partially_filled",
+                                  "pending_cancel", "filled", "canceled", "expired", "rejected"}):
+            raise ValueError("Unverifiable market close response")
+        return oid, status, int(filled)
+
+    def _record_unwind_ack(self, order, intent):
+        state = self._unwind_state(order, intent)
+        self.order_journal.append(
+            "unprotected_position_emergency_flatten_submitted",
+            client_order_id=intent["client_order_id"], symbol=intent["symbol"],
+            entry_order_id=intent["entry_order_id"], requested_qty=intent["requested_qty"],
+            reason="uneconomic fill",
+            emergency_close_order=snapshot_order(order, role_hint="emergency_cleanup"),
+        )
+        return state
+
+    def _unwind_matches(self, symbol, expected):
+        # Order and position endpoints can briefly disagree after an execution.
+        for attempt in range(5):
+            inventory = self._broker_inventory()
+            if (inventory is not None and inventory.get(symbol, 0) == expected
+                    and normalize_symbol(symbol) not in self.fetch_open_order_symbols()):
+                return True
+            if attempt < 4:
+                time.sleep(.1)
+        return False
+
+    def _unwind_entry(self, symbol, entry_id, size, sign):
+        """Close an uneconomic IOC fill. Only terminal, partial progress permits one residual."""
+        client = self.trading_client
+        side = OrderSide.SELL if sign > 0 else OrderSide.BUY
+        remaining = size
+        for leg in range(2):
+            if not self._unwind_matches(symbol, sign * remaining):
+                return False
+            cid = "mm-morning-emergency-" + uuid4().hex[:20]
+            request = MarketOrderRequest(symbol=symbol, qty=remaining, side=side,
+                                         time_in_force=TimeInForce.DAY, client_order_id=cid)
+            intent = self.order_journal.append(
+                "emergency_close_intent", client_order_id=cid, symbol=symbol,
+                entry_order_id=entry_id, requested_qty=remaining, side=side.value,
+            )
+            try:
+                order = client.submit_order(request)
+            except Exception:
+                # The broker may have accepted the request. Never repeat the POST.
+                for attempt in range(3):
+                    try:
+                        order = client.get_order_by_client_id(cid)
+                        break
+                    except Exception:
+                        if attempt == 2:
+                            raise
+                        time.sleep(.1)
+            oid, status, filled = self._record_unwind_ack(order, intent)
+            cancel_sent = False
+            poll = 0
+            limit = 12
+            while poll < limit and status not in {"filled", "canceled", "expired", "rejected"}:
+                if (leg == 0 and poll >= 5 and not cancel_sent
+                        and status == "partially_filled" and filled):
+                    cancel_sent = True
+                    limit = max(limit, poll + 6)
+                    try:
+                        client.cancel_order_by_id(oid)
+                    except Exception:
+                        # A late fill can win the cancellation race. Read its result.
+                        self.logger.warning("Checking uncertain cancellation of %s", oid)
+                time.sleep(.1)
+                poll += 1
+                order = client.get_order_by_id(oid)
+                _, status, filled = self._unwind_state(order, intent, oid, filled)
+            self.order_journal.append("order_state", order=snapshot_order(
+                order, role_hint="emergency_cleanup"))
+            if status == "filled":
+                return self._unwind_matches(symbol, 0)
+            if status not in {"canceled", "expired"} or not filled:
+                return False
+            remaining -= filled
+        return False
+
     def _attach_exit(self, entry, plan, qty, target, portion):
         """Persist a distinct allocation before a single linked exit request."""
         cid = "mm-morning-oco-"+uuid4().hex[:24]
@@ -1669,55 +1774,80 @@ class LivePortfolioManager:
 
         if not fresh():
             return 0
-        quote=self._get_execution_quote(sym,side_val,plan.entry,settings)
-        if not quote:
-            return 0
-        executable,quote_bid,quote_ask=quote
-        curr_price=entry_limit_price=tick(executable,plan.signal.sign)
-        tp_price,sl_price=plan.target,plan.stop
-        if (tick(sl_price,1)!=sl_price or tick(tp_price,1)!=tp_price
-                or (side_val is Side.BUY and sl_price>quote_bid-.01+1e-9)
-                or (side_val is Side.SELL and sl_price<quote_ask+.01-1e-9)):
-            return 0
-        spread=quote_ask-quote_bid
-        decision=allocate(plan,curr_price,spread,capacity,settings)
-        if not decision.approved or not fresh():
-            self.logger.info("Skipping %s at final quote: %s",sym,decision.reason)
-            return 0
-        qty=int(decision.quantity)
         alpaca_side = OrderSide.BUY if side_val is Side.BUY else OrderSide.SELL
         client_order_id = "mm-morning-"+uuid4().hex
-        request=LimitOrderRequest(symbol=sym,qty=qty,side=alpaca_side,type=OrderType.LIMIT,
-                                  time_in_force=TimeInForce.IOC,limit_price=curr_price,
-                                  client_order_id=client_order_id)
-        journal=self.order_journal
-        self.last_submit_failures=0
-        info=dict(client_order_id=client_order_id,symbol=sym)
-        try:
-            journal.append("entry_intent",**info,strategy=VERSION,plan_version=1,origin="paper",
-                setup_id=plan.signal.key,pattern=plan.signal.pattern.value,side=side_val.value,
-                observed_at=plan.signal.at.isoformat(),signal_timestamp=plan.confirmed.isoformat(),
-                expires=cutoff.isoformat(),quantity=qty,signal_entry_price=plan.entry,
-                executable_reference_price=curr_price,limit_price=entry_limit_price,bid=quote_bid,ask=quote_ask,
-                stop_price=sl_price,stop_source=plan.invalidation_source,target_price=tp_price,
-                target_source=plan.target_source,extension=plan.extension,
-                reward_risk=abs(tp_price-curr_price)/abs(curr_price-sl_price),
-                estimated_round_trip_cost_per_share_usd=route_cost(settings,qty,max(tp_price,sl_price),spread)/qty,
-                estimated_commission_per_order_usd=settings.commission_per_order_usd,
-                estimated_commission_per_share_usd=settings.commission_per_share_usd,
-                estimated_exit_spread_per_share_usd=spread/2,
-                estimated_exit_slippage_per_share_usd=max(tp_price,sl_price)*settings.paper_slippage_bps/10000)
-        except Exception:
-            self.order_journal_healthy=False
-            self.logger.exception("Cannot persist entry intent. No order submitted")
+        journal = self.order_journal
+        self.last_submit_failures = 0
+        info = dict(client_order_id=client_order_id,symbol=sym)
+        original = plan
+        quote = self._get_execution_quote(sym,side_val,original.entry,settings)
+        # The first intent reserves the setup. Price revisions use that same ID
+        # and are durable before the only POST, never a cancel-and-resubmit.
+        reserved = False
+        for revision in range(3):
+            if not quote or not fresh():
+                reason = "missing_or_late_quote"
+                break
+            executable,bid,ask = quote
+            spread = quote_spread(bid,ask)
+            plan, reason = reprice_plan(original,spread,settings)
+            if plan is None:
+                break
+            entry_limit_price = tick(executable,plan.signal.sign)
+            tp_price,sl_price = plan.target,plan.stop
+            if (tick(sl_price,1)!=sl_price or tick(tp_price,1)!=tp_price
+                    or (side_val is Side.BUY and sl_price>bid-.01+1e-9)
+                    or (side_val is Side.SELL and sl_price<ask+.01-1e-9)):
+                reason = "stop_clearance"
+                break
+            decision = allocate(plan,entry_limit_price,spread,capacity,settings,ask=ask)
+            if not decision.approved:
+                reason = decision.reason
+                break
+            qty = int(decision.quantity)
+            request = LimitOrderRequest(symbol=sym,qty=qty,side=alpaca_side,type=OrderType.LIMIT,
+                                        time_in_force=TimeInForce.IOC,limit_price=entry_limit_price,
+                                        client_order_id=client_order_id)
+            try:
+                journal.append("entry_repriced" if revision else "entry_intent",
+                    **info,strategy=VERSION,plan_version=1,origin="paper",revision=revision,
+                    setup_id=plan.signal.key,pattern=plan.signal.pattern.value,side=side_val.value,
+                    observed_at=plan.signal.at.isoformat(),signal_timestamp=plan.confirmed.isoformat(),
+                    expires=cutoff.isoformat(),quantity=qty,signal_entry_price=plan.entry,
+                    buying_power_required=decision.buying_power_required,
+                    executable_reference_price=entry_limit_price,limit_price=entry_limit_price,bid=bid,ask=ask,
+                    stop_price=sl_price,stop_source=plan.invalidation_source,target_price=tp_price,
+                    target_source=plan.target_source,extension=plan.extension,
+                    reward_risk=abs(tp_price-entry_limit_price)/abs(entry_limit_price-sl_price),
+                    estimated_round_trip_cost_per_share_usd=route_cost(settings,qty,max(tp_price,sl_price),spread)/qty,
+                    estimated_commission_per_order_usd=settings.commission_per_order_usd,
+                    estimated_commission_per_share_usd=settings.commission_per_share_usd,
+                    estimated_exit_spread_per_share_usd=spread/2,
+                    estimated_exit_slippage_per_share_usd=max(tp_price,sl_price)*settings.paper_slippage_bps/10000)
+            except Exception:
+                self.order_journal_healthy = False
+                self.logger.exception("Cannot persist entry terms. No order submitted")
+                if not revision:
+                    return 0
+                reason = "revision_write_failed"
+                break
+            reserved = True
+            current = self._get_execution_quote(sym,side_val,original.entry,settings)
+            if not current or not fresh():
+                reason = "missing_or_late_quote"
+                break
+            if current == quote:
+                reason = None
+                break
+            quote,reason = current,"unstable_quote"
+        if reason is not None:
+            self.logger.info("Skipping %s at final quote: %s",sym,reason)
+            if reserved:
+                journal.append("entry_submission_aborted",**info,reason=reason)
             return 0
-        attempted=acknowledged=False
+
+        acknowledged=False
         try:
-            current=self._get_execution_quote(sym,side_val,plan.entry,settings)
-            if not current or current!=quote or not fresh():
-                journal.append("entry_submission_aborted",**info,reason="quote_changed_or_late")
-                return 0
-            attempted=True
             submitted_order=client.submit_order(request)
             acknowledged=True
             entry_order_id=getattr(submitted_order,"id",None)
@@ -1781,71 +1911,6 @@ class LivePortfolioManager:
                 self.logger.critical("Unresolved %s: %s",sym,reason)
                 self.on_unprotected(reason)
 
-            def _emergency_flatten_filled(
-                filled_quantity: float,
-                reason: str,
-                *,
-                verify_flat: bool = False,
-            ) -> bool:
-                close_side = (
-                    OrderSide.SELL if alpaca_side is OrderSide.BUY else OrderSide.BUY
-                )
-                try:
-                    emergency_client_order_id = f"mm-morning-emergency-{uuid4().hex[:20]}"
-                    emergency_request = MarketOrderRequest(
-                        symbol=sym,
-                        qty=filled_quantity,
-                        side=close_side,
-                        time_in_force=TimeInForce.DAY,
-                        client_order_id=emergency_client_order_id,
-                    )
-                    emergency_order = self.trading_client.submit_order(emergency_request)
-                    self.logger.critical(
-                        f"[Emergency Flatten] {sym} filled_qty={filled_quantity} "
-                        f"close_order_id={getattr(emergency_order, 'id', 'unknown')} "
-                        f"reason={reason}"
-                    )
-                    if self.order_journal is not None:
-                        self.order_journal.append(
-                            "unprotected_position_emergency_flatten_submitted",
-                            client_order_id=emergency_client_order_id,
-                            symbol=sym,
-                            entry_order_id=entry_order_id,
-                            filled_qty=filled_quantity,
-                            reason=reason,
-                            emergency_close_order=snapshot_order(
-                                emergency_order,
-                                role_hint="emergency_cleanup",
-                                client_order_id=emergency_client_order_id,
-                            ),
-                        )
-                    if verify_flat:
-                        # Only a proven local exit may avoid account-wide escalation.
-                        oid = _broker_order_field(emergency_order, "id")
-                        if not oid:
-                            return False
-                        for attempt in range(5):
-                            result = self.trading_client.get_order_by_id(oid)
-                            if (str(_broker_order_field(result, "id")) == str(oid)
-                                    and _broker_order_text(result, "symbol").upper() == sym
-                                    and _broker_order_text(result, "side") == close_side.value
-                                    and _broker_order_text(result, "status") == "filled"
-                                    and _broker_order_price_matches(result, "filled_qty", filled_quantity)):
-                                inventory = self._broker_inventory()
-                                if (inventory is not None and sym not in inventory
-                                        and norm_sym not in self.fetch_open_order_symbols()):
-                                    return True
-                            if attempt < 4:
-                                time.sleep(.10)
-                        return False
-                    return True
-                except Exception as emergency_error:
-                    self.logger.critical(
-                        f"[Emergency Flatten Failed] {sym} filled_qty={filled_quantity}: "
-                        f"{emergency_error}"
-                    )
-                    return False
-
             final_entry_order, entry_terminal = _wait_for_ioc_terminal(submitted_order)
             if (not entry_order_id or str(getattr(final_entry_order,"id",None))!=str(entry_order_id)
                     or not _broker_order_price_matches(final_entry_order,"qty",qty)
@@ -1899,7 +1964,7 @@ class LivePortfolioManager:
                        capacity.equity*settings.max_portfolio_risk_pct-capacity.open_risk)
             if (size*abs(tp_price-price)<cost*settings.min_gross_to_cost_multiple
                     or size*abs(price-sl_price)+cost>budget):
-                if not _emergency_flatten_filled(size,"uneconomic fill",verify_flat=True):
+                if not self._unwind_entry(sym, str(entry_order_id), size, plan.signal.sign):
                     _append_unprotected("Economic unwind still unverified")
                 return 0
             entry=snapshot_order(final_entry_order,role_hint="entry",client_order_id=client_order_id)
@@ -1931,9 +1996,6 @@ class LivePortfolioManager:
                            protection_check_ms=round(1000*(time.monotonic()-protection_started),1))
             return 1
         except Exception as exc:
-            if not attempted:
-                journal.append("entry_submission_aborted",**info,reason="pre_submit_exception")
-                return 0
             if not acknowledged and is_broker_rejection(exc):
                 journal.append("entry_submission_rejected",**info,error=str(exc))
                 return 0

@@ -11,7 +11,9 @@ from money_mintter.core.live_bot import LivePortfolioManager
 from money_mintter.core.order_journal import OrderLifecycleJournal
 from money_mintter.core.risk import Capacity
 from money_mintter.domain import Side
-from money_mintter.strategy.morning import Pattern, Signal, TradePlan
+from money_mintter.strategy.morning import Pattern, Signal
+from money_mintter.strategy.structure import confirmed_plan
+from money_mintter.strategy.candles import Candle
 from test_execution_contract import FakeExecutionTradingClient, FakeQuoteClient
 
 NOW = datetime(2026, 12, 1, 15, 1, 5, tzinfo=timezone.utc)
@@ -44,7 +46,15 @@ def fixture(tmp_path, d=1, **kwargs):
     pm.entry_cutoff = NOW+timedelta(hours=2)
     side = Side.BUY if d > 0 else Side.SELL
     signal = Signal("ABC", NOW.replace(minute=0,second=0), Pattern.PULLBACK, side, 100)
-    plan = TradePlan(signal,NOW.replace(second=0),100,100-d,100+3*d,"pivot","low",100+5*d)
+    bars = []
+    for i in range(31):
+        base = 100-.20*d if i<30 else 100.
+        outer = 100+3*d if i==12 else base+.10*d
+        inner = 100-.98*d if i==26 else base-.10*d
+        high,low = max(outer,inner),min(outer,inner)
+        bars.append(Candle("ABC",signal.at+timedelta(minutes=i-30),base,high,low,base,100))
+    plan,reason=confirmed_plan(signal,bars,(105,95),NOW.replace(second=0),.02,settings)
+    assert reason=="confirmed" and plan.stop==100-d
     return pm, client, alarms, (plan,CAP,settings,NOW)
 
 
@@ -83,7 +93,7 @@ def test_no_retry_or_cross_mode(tmp_path,fault):
         prior = pm.order_journal.append
         def write(*a, **kw):
             result = prior(*a, **kw)
-            pm.stock_client.prices["ABC"] = 99.8
+            pm.stock_client.prices["ABC"] = 98.7  # outside the permitted deviation
             return result
         pm.order_journal.append = write
     elif fault == "occupied":

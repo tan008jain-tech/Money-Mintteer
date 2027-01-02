@@ -84,3 +84,25 @@ def test_newer_locked_snapshot_invalidates_concurrent_older_stream_quote():
     for _ in range(2):
         assert stream.get_latest_quote("ABC", max_age_seconds=10, wait_seconds=0) is None
     assert "ABC" not in stream._quotes
+
+
+def test_repeat_snapshot_is_fresh_only_under_original_timestamp(monkeypatch):
+    now = datetime.now(timezone.utc)
+    item = NS(timestamp=now, symbol="ABC", bid_price=14.67, ask_price=14.68)
+    stream = SIPQuoteStream("x","y",logging.getLogger(),
+                            snapshot_client=NS(get_stock_latest_quote=lambda r: {"ABC": item}))
+    stream._run_finished=True
+    read=lambda:stream.get_latest_quote("ABC",max_age_seconds=10,wait_seconds=0)
+    first=read()
+    assert first and read()==first
+    item.ask_price=14.69
+    assert read() is None  # conflicting values for one timestamp
+    item.ask_price=14.68
+    assert read() is None
+    item.timestamp=now+timedelta(milliseconds=100)
+    assert read()
+    item.timestamp=now
+    assert read() is None
+    item.timestamp=now+timedelta(milliseconds=100)
+    monkeypatch.setattr(stream,"age_bounds",lambda _: (11.,11.))
+    assert read() is None

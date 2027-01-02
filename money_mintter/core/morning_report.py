@@ -85,8 +85,8 @@ def build(window, panel, series, previous, metadata, capacity, settings):
     for start,items in sorted(queue.items()):
         free = capacity
         reserved = [r for r in reserved if r[0]>start]
-        for _,symbol,q,p,risk in reserved:
-            free = free.take(symbol,q,p,risk)
+        for _,symbol,q,p,risk,charge in reserved:
+            free = free.take(symbol,q,p,risk,charge)
         rank = 0
         while items:
             ready, rejected = rank_plans(items,free,settings)
@@ -106,8 +106,9 @@ def build(window, panel, series, previous, metadata, capacity, settings):
             trace.update(reason="modeled", shares=q, risk=allocation.capital_at_risk,
                          end=end.isoformat(), allocation_rank=rank)
             picked.append((plan,q,price,spread,budget,start,end))
-            reserved.append((end,plan.symbol,q,price,allocation.capital_at_risk))
-            free = free.take(plan.symbol,q,price,allocation.capital_at_risk)
+            hold = (plan.symbol,q,price,allocation.capital_at_risk,allocation.buying_power_required)
+            reserved.append((end,*hold))
+            free = free.take(*hold)
             items = [item for item in items if item[0]!=plan]
 
     # Labels are a separate pass. Incomplete paths never become wins, losses or zero returns.

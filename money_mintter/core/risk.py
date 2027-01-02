@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from math import floor
+from decimal import Decimal
 
 
 @dataclass(frozen=True, slots=True)
@@ -10,6 +11,7 @@ class RiskDecision:
     quantity: float = 0.0
     capital_at_risk: float = 0.0
     reason: str = ""
+    buying_power_required: float = 0.0
 
 
 class RiskEngine:
@@ -84,14 +86,17 @@ class Capacity:
     occupied: frozenset[str]
     reserved_cash: float = 0.0
 
-    def take(self, symbol, quantity, price, risk):
+    def take(self, symbol, quantity, price, risk, buying_power_required=None):
         """Consume only filled or reserved shares. Rebuild from broker facts on release."""
         from math import isfinite
         if (symbol in self.occupied or not isinstance(quantity, int) or quantity <= 0
                 or not isfinite(price) or price <= 0 or not isfinite(risk) or risk < 0):
             raise ValueError("Invalid reservation")
         amount = quantity * price
-        return Capacity(self.equity, self.buying_power-amount, self.exposure+amount,
+        charge = amount if buying_power_required is None else buying_power_required
+        if not isfinite(charge) or charge + 1e-9 < amount:
+            raise ValueError("Invalid buying power reservation")
+        return Capacity(self.equity, self.buying_power-charge, self.exposure+amount,
                         self.open_risk+risk, self.occupied | {symbol}, self.reserved_cash)
 
 
@@ -111,7 +116,7 @@ def route_cost(settings, qty, exit_price, spread, *, portions=None):
     return fees + qty*(spread/2 + exit_price*settings.paper_slippage_bps/10000)
 
 
-def allocate(plan, price, spread, capacity, settings):
+def allocate(plan, price, spread, capacity, settings, *, ask=None):
     """Whole shares bounded by cash and risk, independent of empty slot count."""
     from math import isfinite
     from money_mintter.strategy.structure import plan_valid
@@ -122,14 +127,24 @@ def allocate(plan, price, spread, capacity, settings):
         return RiskDecision(False, reason="invalid_price_or_capacity")
     if plan.signal.symbol in c.occupied or len(c.occupied) >= settings.max_open_positions:
         return RiskDecision(False, reason="occupied")
-    cash = min(c.equity-c.exposure,c.buying_power)-c.reserved_cash
+    # Cash exposure and the broker's opening-short buying-power test differ.
+    # In a modeled trade the executable short price represents the bid.
+    charge = Decimal(str(price))
+    if plan.signal.sign < 0:
+        if ask is not None and (not isfinite(ask) or ask <= 0):
+            return RiskDecision(False, reason="invalid_ask")
+        market_ask = Decimal(str(ask)) if ask is not None else charge+Decimal(str(spread))
+        charge = max(charge, Decimal("1.03")*market_ask)
+    available = Decimal(str(c.buying_power))-Decimal(str(c.reserved_cash))
+    power_limit = max(0, int(available // charge))
+    cash = c.equity-c.exposure-c.reserved_cash
     nominal = min(cash, c.equity*min(settings.max_position_pct, settings.max_single_position_pct))
     budget = min(c.equity*settings.risk_per_trade_pct,
                  c.equity*settings.max_portfolio_risk_pct-c.open_risk)
     distance = abs(price-plan.stop)
     worst = max(plan.target,plan.stop)
     # Monotone all-in loss, including both minimum commissions.
-    lo, hi = 0, max(0, floor(nominal/price))
+    lo, hi = 0, max(0, min(power_limit, floor(nominal/price)))
     while lo < hi:
         n = (lo+hi+1)//2
         if n*distance + route_cost(settings,n,worst,spread) <= budget:
@@ -141,7 +156,7 @@ def allocate(plan, price, spread, capacity, settings):
     cost = route_cost(settings,lo,worst,spread)
     if lo*abs(plan.target-price) < settings.min_gross_to_cost_multiple*cost:
         return RiskDecision(False, reason="cost")
-    return RiskDecision(True, lo, lo*distance+cost, "approved")
+    return RiskDecision(True, lo, lo*distance+cost, "approved", float(charge*lo))
 
 
 def rank_plans(priced, capacity, settings):
@@ -149,9 +164,11 @@ def rank_plans(priced, capacity, settings):
     from money_mintter.core.sectors import exposure_group
     from money_mintter.strategy.morning import Pattern
     ready, rejected = [], []
-    for plan, price, spread in priced:
+    for item in priced:
+        plan, price, spread = item[:3]
+        ask = item[3] if len(item)==4 else None  # Recorded studies model the ask.
         signal = plan.signal
-        result = allocate(plan,price,spread,capacity,settings)
+        result = allocate(plan,price,spread,capacity,settings,ask=ask)
         if not result.approved:
             rejected.append((plan,result.reason))
             continue

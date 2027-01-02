@@ -1,12 +1,13 @@
 """Pure decision records. A prediction has no authority to send orders."""
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from enum import Enum
 from zoneinfo import ZoneInfo
 
 from money_mintter.domain import Side
+from money_mintter.strategy.candles import Candle
 
 NY = ZoneInfo("America/New_York")
 VERSION = "morning.v1"
@@ -65,6 +66,10 @@ class TradePlan:
     target_source: str
     invalidation_source: str
     extension: float | None = None
+    # Freeze only the completed bars available at confirmation. A later quote
+    # may change clearance, never the observation window or the setup key.
+    confirmation_bars: tuple[Candle, ...] = field(default=(), repr=False, compare=False)
+    prior_levels: tuple[float, float] | None = field(default=None, repr=False, compare=False)
 
     @property
     def symbol(self):

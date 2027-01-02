@@ -144,7 +144,7 @@ class ProfitReview:
     def update(self, journal, client, now, logger):
         events = list(journal.read_events())
         intents = {e["client_order_id"]: e for e in events
-                   if e["event_type"] == "entry_intent" and e.get("client_order_id")}
+                   if e["event_type"] in {"entry_intent","entry_repriced"} and e.get("client_order_id")}
         windows = [w for w in exposure_windows(events, now)
                    if w[0] not in self.finished and w[3] < w[4]]
         if not windows:

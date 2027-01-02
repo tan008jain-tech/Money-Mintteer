@@ -11,7 +11,7 @@ from money_mintter.core.observation import prepare
 from money_mintter.core.panel import MINUTE, SessionBars, observations, read_sip
 from money_mintter.core.risk import Capacity, rank_plans, route_cost
 from money_mintter.strategy.morning import NY, VERSION, ranked_signals
-from money_mintter.strategy.structure import confirmed_plan, tick
+from money_mintter.strategy.structure import confirmed_plan, quote_spread, tick
 
 
 def capacity_from_snapshot(manager, settings, equity, power, positions, locked):
@@ -155,14 +155,15 @@ class MorningSession:
                 self.record("skip",at,key=key,reason="quote_unavailable")
                 continue
             price,bid,ask=quote
-            plan, reason = confirmed_plan(sig,bars,previous,at,ask-bid,self.settings)
+            spread = quote_spread(bid,ask)
+            plan, reason = confirmed_plan(sig,bars,previous,at,spread,self.settings)
             if not plan:
                 self.record("skip",at,key=key,reason=reason)
                 continue
             self.record("confirmation",at,key=key,bid=bid,ask=ask,trigger=plan.entry,
                         stop=plan.stop,target=plan.target,extension=plan.extension,
                         stop_source=plan.invalidation_source,target_source=plan.target_source)
-            ready.append((plan,tick(price,sig.sign),ask-bid))
+            ready.append((plan,tick(price,sig.sign),spread,ask))
         return ready
 
     def cycle(self, manager, data, now, capacity, refresh, halted):
@@ -176,7 +177,12 @@ class MorningSession:
         result.update(evaluated=len(self.panel.members) if at in self.grids else 0,
                       signals=len(self.pending))
         if manager.quote_stream and self.pending:
-            manager.quote_stream.subscribe({s.symbol for s in self.pending.values()})
+            try:
+                manager.quote_stream.subscribe({s.symbol for s in self.pending.values()})
+            except RuntimeError:
+                if manager.quote_stream.snapshot_client is None:
+                    raise
+                self.log.warning("SIP stream unavailable. Checking same-feed snapshots per symbol.")
         items = self.candidates(manager,now,deadline)
         while items and capacity and not halted() and monotonic()<deadline:
             ranked,rejected = rank_plans(items,capacity,self.settings)

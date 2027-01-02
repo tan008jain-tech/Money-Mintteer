@@ -235,6 +235,10 @@ class SIPQuoteStream:
         with self._condition:
             while not self._run_finished and not self._stop_requested:
                 quote = self._quotes.get(normalized)
+                if quote is not None and quote.source == "REST":
+                    # Ask SIP again at each decision instead of reusing an old
+                    # snapshot as though a live stream were updating it.
+                    break
                 if quote is not None:
                     young, old = self.age_bounds(quote.timestamp)
                     residence = time.monotonic()-quote.received if quote.received is not None else 0
@@ -282,21 +286,32 @@ class SIPQuoteStream:
                 self._status[normalized] = "locked_crossed_or_invalid"
                 self.logger.warning("[SIP snapshot] %s invalid market", normalized)
                 return None
-            if current and current.timestamp >= stamp and not (self._stop_requested or self._run_finished):
-                low, high = self.age_bounds(current.timestamp)
-                if (low >= -max_future_skew_seconds and high <= max_age_seconds
-                        and time.monotonic()-current.received <= max_age_seconds):
-                    return current
+            if current and not self._stop_requested:
+                identical = current.timestamp == stamp
+                if identical and (current.bid_price != bid or current.ask_price != ask):
+                    self._quotes.pop(normalized, None)
+                    self._status[normalized] = "conflicting_snapshot"
+                    return None
+                # A repeated snapshot confirms the same market. Preserve the
+                # original receive time, including when the stream is down.
+                newer_stream = (current.source=="WebSocket" and not self._run_finished
+                                 and current.timestamp > stamp)
+                if identical or newer_stream:
+                    low, high = self.age_bounds(current.timestamp)
+                    if (low >= -max_future_skew_seconds and high <= max_age_seconds
+                            and time.monotonic()-current.received <= max_age_seconds):
+                        return current
             if (self._stop_requested or not valid
                     or young < -max_future_skew_seconds or old > max_age_seconds
                     or (last is not None and stamp <= last)):
                 self.logger.warning("[SIP snapshot] %s rejected age=[%.3f,%.3f] last=%s",
                                     normalized, young, old, last)
                 return None
-            self._quotes.pop(normalized, None)
             self._last_update[normalized] = stamp
             self.logger.info("[SIP recovery] %s fresh SIP snapshot", normalized)
-            return SIPQuote(normalized, stamp, bid, ask, received=time.monotonic(), source="REST")
+            result = SIPQuote(normalized, stamp, bid, ask, received=time.monotonic(), source="REST")
+            self._quotes[normalized] = result
+            return result
 
     @property
     def last_error(self) -> BaseException | None:

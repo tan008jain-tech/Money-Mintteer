@@ -93,15 +93,17 @@ def confirmed_plan(signal, history, previous, as_of, spread, settings):
         if min(d*_extreme(b,-d) for b in base) >= d*boundary:
             return None, "no_breach"
     pivot = min(base, key=lambda b:d*_extreme(b,-d))
-    clearance = max(.01, spread, .1*median(b.range for b in known[-15:]))
-    stop = tick(_extreme(pivot,-d)-d*clearance,-d)
+    # Avoid adding a whole tick when subtracting two decimal quote prices.
+    ranges = (Decimal(str(b.high))-Decimal(str(b.low)) for b in known[-15:])
+    clearance = max(Decimal(".01"), Decimal(str(spread)), median(ranges)/10)
+    stop = tick(Decimal(str(_extreme(pivot,-d)))-d*clearance,-d)
     anchor = known[-1].close
     levels = sorted(((level, source) for level, source in _targets(known,previous,d)
                      if d*(level-anchor)>0), key=lambda pair:d*pair[0])
     if not levels:
         return None, "no_destination"
     target, source = levels[0]
-    extension = next((x for x,_ in levels if d*(x-target)>clearance), None)
+    extension = next((x for x,_ in levels if d*(Decimal(str(x))-Decimal(str(target)))>clearance), None)
     for b in bars[i:]:
         if d*(_extreme(b,-d)-stop) <= 0:
             return None, "invalidated"
@@ -112,8 +114,24 @@ def confirmed_plan(signal, history, previous, as_of, spread, settings):
         if b.timestamp != bars[-1].timestamp:
             return None, "missed_confirmation"
         plan = TradePlan(signal, b.timestamp+MINUTE, b.close, stop, target, source,
-                         f"{invalidation}@{pivot.timestamp.isoformat()}", extension)
+                         f"{invalidation}@{pivot.timestamp.isoformat()}", extension,
+                         tuple(bars), tuple(previous) if previous else None)
         if not plan_valid(plan, b.close, settings):
             return None, "insufficient_room"
         return plan, "confirmed"
     return None, "waiting"
+
+def quote_spread(bid, ask):
+    return float(Decimal(str(ask))-Decimal(str(bid)))
+
+
+def reprice_plan(plan, spread, settings):
+    """Replay the same first confirmation with current clearance and no new bars."""
+    if not plan.confirmation_bars or not plan.prior_levels:
+        return None, "missing_confirmation_inputs"
+    updated, reason = confirmed_plan(plan.signal, plan.confirmation_bars, plan.prior_levels,
+                                     plan.confirmed, spread, settings)
+    if updated and (updated.confirmed != plan.confirmed or updated.entry != plan.entry
+                    or updated.target != plan.target):
+        return None, "changed_confirmation"
+    return updated, reason
